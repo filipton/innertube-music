@@ -128,6 +128,10 @@ pub struct Channel {
     /// What a request names to be served as this channel ([`crate::InnerTube::set_channel`]); None for the
     /// account's own channel, which is served when none is named.
     pub page_id: Option<String>,
+    /// The Google account's id: the same for each of its channels, wherever it signs in, and for as long as
+    /// the account lives. The account's part of the channel's data sync id, which is `<page id>||<account
+    /// id>` for a channel the account manages and `<account id>||` for its own.
+    pub account_id: Option<String>,
 }
 
 /// Songs, albums, artists and playlists of a search, in YouTube's order.
@@ -1194,6 +1198,13 @@ fn page_id(item: &Value) -> Option<&str> {
     tokens.iter().find_map(|t| str_at(t, "/pageIdToken/pageId"))
 }
 
+/// The Google account's id: the account part of YouTube's data sync id.
+fn account_id(item: &Value) -> Option<String> {
+    let tokens = item.pointer("/serviceEndpoint/selectActiveIdentityEndpoint/supportedTokens")?.as_array()?;
+    let (first, account) = tokens.iter().find_map(|t| str_at(t, "/datasyncIdToken/datasyncIdToken"))?.split_once("||")?;
+    Some(if account.is_empty() { first } else { account }).filter(|a| !a.is_empty()).map(str::to_string)
+}
+
 /// The account's channels, from its channel switcher (`account/accounts_list`).
 pub(crate) fn channels(v: &Value) -> Vec<Channel> {
     account_items(v).filter_map(|item| {
@@ -1203,6 +1214,7 @@ pub(crate) fn channels(v: &Value) -> Vec<Channel> {
             thumbnail: item.get("accountPhoto").and_then(thumbnail),
             selected: item.get("isSelected").and_then(Value::as_bool).unwrap_or(false),
             page_id: page_id(item).map(str::to_owned),
+            account_id: account_id(item),
         })
     }).collect()
 }
