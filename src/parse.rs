@@ -670,7 +670,8 @@ pub(crate) fn playlist(v: &Value, id: &str) -> (PlaylistPage, Option<String>) {
     let header = responsive_header(v).unwrap_or(&Value::Null);
     let songs = listed_songs(v, "musicPlaylistShelfRenderer");
     let more = more_rows(sections(v, LISTS).find_map(|s| s.pointer("/musicPlaylistShelfRenderer/contents")));
-    let counted = header.get("secondSubtitle").map(runs).and_then(|r| r.first().and_then(|r| r.text.split_whitespace().next()).map(|n| n.replace(',', "")).and_then(|n| n.parse().ok()));
+    // "150 songs • 11+ hours", or with its views first: "9M views • 248 tracks • 19 hours".
+    let counted = header.get("secondSubtitle").map(runs).and_then(|r| segments(&r).find_map(|s| song_count(&joined(s))));
     let playlist = Playlist {
         id: id.to_string(),
         title: header.get("title").map(|t| joined(&runs(t))).unwrap_or_default(),
@@ -980,6 +981,15 @@ mod tests {
         assert_eq!(p.songs[1].artist, "Daft Punk, Pharrell Williams & Nile Rodgers");
         assert_eq!(p.songs.len(), 3);
         assert_eq!((s.set_video_id.as_deref(), &p.songs[1].set_video_id), (Some("56B44F6D10557CC6"), &None), "its place, where the playlist names one");
+    }
+
+    /// Someone's playlist counts its songs after its views, as tracks.
+    #[test]
+    fn a_playlist_counted_after_its_views() {
+        let mut v = json("playlist");
+        let header = "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer/secondSubtitle";
+        *v.pointer_mut(header).unwrap() = serde_json::json!({ "runs": [{ "text": "9M views" }, { "text": " • " }, { "text": "1,248 tracks" }, { "text": " • " }, { "text": "19 hours" }] });
+        assert_eq!(playlist(&v, "VLx").0.playlist.song_count, Some(1248));
     }
 
     /// One of the account's own playlists keeps its header inside the one its page edits it with.
