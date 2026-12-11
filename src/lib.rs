@@ -723,10 +723,35 @@ impl InnerTube {
         Ok(items)
     }
 
-    /// The playlists in the account's library ("Liked music" among them).
+    /// The playlists in the account's library ("Liked music" among them), then those youtube.com's
+    /// library adds: playlists saved there from other channels, which YouTube Music's leaves out
+    /// ([`parse::youtube_library_playlists`]). Asked side by side; youtube.com's unanswered, YouTube
+    /// Music's alone.
     pub async fn library_playlists<H: Http + Sync>(&self, http: &H) -> Result<Vec<Playlist>, H::Error> {
-        let items = self.library(http, "FEmusic_liked_playlists").await?;
-        Ok(items.into_iter().filter_map(|i| if let Item::Playlist(p) = i { Some(p) } else { None }).collect())
+        if self.cookies().is_none() {
+            return Err(Error::SignedOut);
+        }
+        let (items, more) = both(self.library(http, "FEmusic_liked_playlists"), self.youtube_library_playlists(http)).await;
+        let mut lists: Vec<Playlist> = items?.into_iter().filter_map(|i| if let Item::Playlist(p) = i { Some(p) } else { None }).collect();
+        for p in more.unwrap_or_default() {
+            if !lists.iter().any(|l| l.id == p.id) {
+                lists.push(p);
+            }
+        }
+        Ok(lists)
+    }
+
+    /// The playlists of youtube.com's library, page after page ([`LIBRARY_PAGES`] at most).
+    async fn youtube_library_playlists<H: Http + Sync>(&self, http: &H) -> Result<Vec<Playlist>, H::Error> {
+        let first = self.call(&WEB, http, "browse", json!({ "browseId": "FEplaylist_aggregation" })).await?;
+        let (mut lists, mut next) = (parse::youtube_library_playlists(&first), parse::library_next(&first));
+        for _ in 1..LIBRARY_PAGES {
+            let Some(token) = next.take() else { break };
+            let more = self.call(&WEB, http, "browse", json!({ "continuation": token })).await?;
+            lists.extend(parse::youtube_library_playlists(&more));
+            next = parse::library_next(&more);
+        }
+        Ok(lists)
     }
 
     /// The albums saved to the account's library.
@@ -1444,12 +1469,12 @@ pub(crate) mod tests {
     fn a_channel_chosen_is_named_in_music_requests() {
         let yt = signed_in();
         yt.set_channel(Some("100000000000000000001".into()));
-        let fake = Fake::with(vec![ok("library_playlists"), ok("accounts_list"), ok("player")]);
+        let fake = Fake::with(vec![ok("library_playlists"), ok("youtube_library_playlists"), ok("accounts_list"), ok("player")]);
         ready(yt.library_playlists(&fake)).unwrap();
         ready(yt.channels(&fake)).unwrap();
         ready(yt.player(&fake, "v")).unwrap();
         let named: Vec<Option<String>> = fake.asked().iter().map(|r| body(r)["context"]["user"]["onBehalfOfUser"].as_str().map(str::to_string)).collect();
-        assert_eq!(named, [Some("100000000000000000001".to_string()), None, None]);
+        assert_eq!(named, [Some("100000000000000000001".to_string()), None, None, None], "youtube.com's library is the account's own");
         yt.set_channel(None);
         let fake = Fake::with(vec![ok("library_playlists")]);
         ready(yt.library_playlists(&fake)).unwrap();
@@ -1481,8 +1506,29 @@ pub(crate) mod tests {
         let fake = Fake::answering(&[(200, &first.to_string()), (200, &second.to_string()), (200, &third.to_string())]);
         let all = ready(signed_in().library_playlists(&fake)).unwrap();
         assert_eq!(all.len(), on_first + 2);
-        let tokens: Vec<Value> = fake.asked().iter().map(|r| body(r)["continuation"].clone()).collect();
+        let tokens: Vec<Value> = fake.asked().iter().filter(|r| r.url.contains("music.youtube.com")).map(|r| body(r)["continuation"].clone()).collect();
         assert_eq!(tokens, [Value::Null, json!("T1"), json!("T2")]);
+    }
+
+    /// youtube.com's library adds the playlists YouTube Music's leaves out: those saved from other
+    /// channels and the account's own, but not "Liked videos" and "Watch later", which YouTube Music
+    /// cannot open. Unanswered, YouTube Music's list stands alone.
+    #[test]
+    fn youtube_s_library_adds_the_playlists_saved_there() {
+        let fake = Fake::with(vec![ok("library_playlists"), ok("youtube_library_playlists")]);
+        let lists = ready(signed_in().library_playlists(&fake)).unwrap();
+        let added: Vec<(&str, &str, Option<&str>, Option<u32>)> = lists[2..].iter().map(|p| (p.id.as_str(), p.title.as_str(), p.author.as_deref(), p.song_count)).collect();
+        assert_eq!(added, [
+            ("VLPLmyownmix01", "My mix", None, Some(201)),
+            ("VLPL4qIyW8RUjK0JtUGqL6DwaoVhxI7H_b4g", "Lalka - streszczenie szczegółowe", Some("lekturek.pl"), Some(26)),
+            ("VLPLOYHgt8dIdozLkGbbrfasEisIsgVm7OYc", "Wyprawa do wnętrza ego", Some("Pasja informatyki"), Some(7)),
+        ]);
+        assert!(lists[2..].iter().all(|p| p.thumbnail.as_deref().is_some_and(|t| t.starts_with("https://"))));
+        assert_eq!(fake.asked()[1].url, "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false");
+        assert_eq!(body(&fake.asked()[1])["browseId"], "FEplaylist_aggregation");
+
+        let alone = ready(signed_in().library_playlists(&Fake::with(vec![ok("library_playlists")]))).unwrap();
+        assert_eq!(alone.len(), 2);
     }
 
     /// The library, likes and the account's name need an account: nothing is asked without one.
@@ -1629,14 +1675,14 @@ pub(crate) mod tests {
     /// The library's playlists, without the "New playlist" button; its albums.
     #[test]
     fn library_pages() {
-        let fake = Fake::with(vec![ok("library_playlists"), ok("library_albums"), ok("playlist")]);
+        let fake = Fake::with(vec![ok("library_playlists"), ok("youtube_library_playlists"), ok("library_albums"), ok("playlist")]);
         let yt = signed_in();
         let lists = ready(yt.library_playlists(&fake)).unwrap();
-        assert_eq!(lists.iter().map(|p| (p.id.as_str(), p.title.as_str(), p.song_count)).collect::<Vec<_>>(), [("VLLM", "Liked music", None), ("VLOLAK5uy_lNVBcjNtiCwq-n95uoxJ-Gd4vsfMkyZNs", "Top songs", Some(150))]);
+        assert_eq!(lists.iter().take(2).map(|p| (p.id.as_str(), p.title.as_str(), p.song_count)).collect::<Vec<_>>(), [("VLLM", "Liked music", None), ("VLOLAK5uy_lNVBcjNtiCwq-n95uoxJ-Gd4vsfMkyZNs", "Top songs", Some(150))]);
         let albums = ready(yt.library_albums(&fake)).unwrap();
         assert_eq!(albums.iter().map(|a| (a.title.as_str(), a.year, a.artists[0].id.as_str())).collect::<Vec<_>>(), [("Random Access Memories", 2013, "UCRr1xG_2WIDs18a6cIiCxeA"), ("Homework", 1997, "UCRr1xG_2WIDs18a6cIiCxeA")]);
         assert_eq!(ready(yt.liked_songs(&fake)).unwrap().len(), 3);
-        assert_eq!(body(&fake.asked()[2])["browseId"], "VLLM");
+        assert_eq!(body(&fake.asked()[3])["browseId"], "VLLM");
     }
 
     /// The artists subscribed to and the songs in the library, both one list. Their answers are

@@ -822,6 +822,47 @@ pub(crate) fn library_next(v: &Value) -> Option<String> {
     find(v).map(str::to_string)
 }
 
+/// The playlists youtube.com's own library lists (its first page, or a further one), but those YouTube
+/// Music cannot open: "Liked videos" (`LL`) and "Watch later" (`WL`). Its own and those saved from
+/// other channels; YouTube Music's library lists only the ones made or saved there.
+pub(crate) fn youtube_library_playlists(v: &Value) -> Vec<Playlist> {
+    fn lockups<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+        match v {
+            Value::Object(o) => match o.get("lockupViewModel") {
+                Some(l) => out.push(l),
+                None => o.values().for_each(|x| lockups(x, out)),
+            },
+            Value::Array(a) => a.iter().for_each(|x| lockups(x, out)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    lockups(v, &mut found);
+    found.into_iter().filter(|l| str_at(l, "/contentType") == Some("LOCKUP_CONTENT_TYPE_PLAYLIST")).filter_map(|l| {
+        let id = str_at(l, "/contentId").filter(|id| !matches!(*id, "LL" | "WL"))?;
+        let meta = l.pointer("/metadata/lockupMetadataViewModel")?;
+        let image = l.pointer("/contentImage/collectionThumbnailViewModel/primaryThumbnail/thumbnailViewModel")?;
+        let badges = image.get("overlays").and_then(Value::as_array).into_iter().flatten()
+            .flat_map(|o| o.pointer("/thumbnailOverlayBadgeViewModel/thumbnailBadges").and_then(Value::as_array).into_iter().flatten());
+        // "26 videos", "1 video".
+        let song_count = badges.filter_map(|b| str_at(b, "/thumbnailBadgeViewModel/text")).find_map(|t| {
+            let (n, unit) = t.split_once(' ')?;
+            matches!(unit, "video" | "videos" | "song" | "songs").then(|| n.replace(',', "").parse().ok()).flatten()
+        });
+        // Its first row names who made it ("Pasja informatyki • Playlist"), or how it is shared when it is the account's.
+        let made_by = str_at(meta, "/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text/content")
+            .filter(|by| !matches!(*by, "Private" | "Public" | "Unlisted"));
+        Some(Playlist {
+            id: format!("VL{id}"),
+            title: str_at(meta, "/title/content")?.to_string(),
+            author: made_by.map(String::from),
+            song_count,
+            thumbnail: image.pointer("/image/sources").and_then(|s| thumbnail(&serde_json::json!({ "thumbnails": s }))),
+            ..Default::default()
+        })
+    }).collect()
+}
+
 pub(crate) fn library(v: &Value) -> Vec<Item> {
     let mut items = Vec::new();
     for s in sections(v, "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents") {
