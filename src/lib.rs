@@ -708,7 +708,16 @@ impl InnerTube {
         // YouTube Music's songs lead, in the whole search's order; music videos and uploads follow, still found.
         let mut songs = merged(all.songs, s.songs, |s| &s.video_id);
         songs.sort_by_key(|x| x.video);
+        // Only a song credited to a profile can need the artist filter to resolve its owner.
+        if tracks_only && !songs.iter().flat_map(|s| &s.artists).any(|a| profiles.contains(&a.id)) {
+            self.fill_lengths(http, &mut songs).await;
+            return Ok(SearchResults { songs, playlists: all.playlists, ..Default::default() });
+        }
         let ids = missing_ids(songs.iter());
+        let details = std::sync::OnceLock::new();
+        let lengths = async {
+            let _ = details.set(self.details(http, ids).await);
+        };
         let listings = async {
             let (ar, artist_profiles) = match ar {
                 Some(ready) => ready?,
@@ -760,7 +769,11 @@ impl InnerTube {
                     artists.insert(0, artist.clone());
                 }
                 if let Search::All(first) = scope {
-                    first(&SearchResults { artists: artists.iter().chain(&pictured).chain(&others).cloned().collect(), ..found.clone() });
+                    let mut part = SearchResults { artists: artists.iter().chain(&pictured).chain(&others).cloned().collect(), ..found.clone() };
+                    if let Some(known) = details.get() {
+                        apply_details(&mut part.songs, known);
+                    }
+                    first(&part);
                 }
                 Ok::<_, Error<H::Error>>(())
             };
@@ -778,9 +791,11 @@ impl InnerTube {
             }
             Ok::<_, Error<H::Error>>(found)
         };
-        let (found, details) = both(listings, self.details(http, ids)).await;
+        let (found, ()) = both(listings, lengths).await;
         let mut found = found?;
-        apply_details(&mut found.songs, &details);
+        if let Some(known) = details.get() {
+            apply_details(&mut found.songs, known);
+        }
         Ok(found)
     }
 
@@ -1592,6 +1607,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn suggestions_also_come_in_music_shelves() {
+        let v: Value = serde_json::from_str(&fixture("suggestions")).unwrap();
+        let rows = &v["contents"][0]["searchSuggestionsSectionRenderer"]["contents"];
+        let answer = json!({"contents": [{"sectionListRenderer": {"contents": [
+            {"musicShelfRenderer": {"contents": [rows[0], {"musicResponsiveListItemRenderer": {}}]}},
+            {"musicShelfRenderer": {"contents": [rows[1]]}}
+        ]}}]});
+        assert_eq!(parse::suggestions(&answer), ["pink floyd", "pink floyd time"]);
+    }
+
+    #[test]
     fn radio_asks_for_related_tracks_without_audio() {
         let fake = Fake::answering(&[(200, &fixture("radio"))]);
         let songs = ready(InnerTube::default().radio(&fake, "dQw4w9WgXcQ")).unwrap();
@@ -1821,6 +1847,53 @@ pub(crate) mod tests {
         assert_eq!((&part.albums, &part.playlists), (&found.albums, &found.playlists), "its albums and playlists final");
         let ids = |a: &[Artist]| a.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&part.artists), ids(&found.artists), "the same artists, some yet without pictures");
+    }
+
+    #[test]
+    fn track_search_does_not_wait_for_artists_when_no_profile_is_credited() {
+        let all = fixture("search_typo_all").replace("MUSIC_PAGE_TYPE_USER_CHANNEL", "MUSIC_PAGE_TYPE_ARTIST");
+        let fake = Fake::answering(&[(200, &all), (200, &fixture("search_typo_songs")), (503, "{}"), (200, &fixture("queue"))]);
+        let found = ready(InnerTube::default().search_tracks(&fake, "Mahpra")).unwrap();
+        assert_eq!(found.songs[0].title, "Doomed");
+        assert!(fake.asked().iter().any(|r| r.url.contains("/get_queue")));
+    }
+
+    #[test]
+    fn the_first_results_include_lengths_that_arrived_during_artist_checks() {
+        struct SlowBrowse(Fake);
+        impl Http for SlowBrowse {
+            type Error = ();
+            async fn send(&self, request: Request) -> std::result::Result<Response, ()> {
+                if request.url.contains("/browse") {
+                    let mut pending = true;
+                    std::future::poll_fn(|cx| {
+                        if std::mem::take(&mut pending) {
+                            cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        } else {
+                            std::task::Poll::Ready(())
+                        }
+                    }).await;
+                }
+                self.0.send(request).await
+            }
+        }
+        let all = fixture("search_typo_all");
+        let v = parse::search(&serde_json::from_str(&all).unwrap());
+        let id = &v.songs.iter().find(|s| s.video && s.duration == 0).unwrap().video_id;
+        let queue = fixture("queue").replace("hHZ4ej144rc", id);
+        let fake = SlowBrowse(Fake::answering(&[(200, &all), (200, &fixture("search_typo_songs")), (200, "{}"),
+            (200, &fixture("search_typo_artists")), (200, &queue), (200, "{}"), (200, "{}")]));
+        let mut first = None;
+        let api = InnerTube::default();
+        let found = {
+            let mut f = std::pin::pin!(api.search_in_parts(&fake, "Mahpra", |r| first = Some(r.clone())));
+            assert!(f.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+            ready(f).unwrap()
+        };
+        let duration = |r: &SearchResults| r.songs.iter().find(|s| s.video_id == *id).unwrap().duration;
+        assert!(duration(&found) > 0);
+        assert_eq!(duration(&first.unwrap()), duration(&found));
     }
 
     #[test]

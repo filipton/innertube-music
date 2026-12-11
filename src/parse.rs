@@ -496,13 +496,15 @@ fn sections<'a>(v: &'a Value, pointer: &str) -> impl Iterator<Item = &'a Value> 
     v.pointer(pointer).and_then(Value::as_array).into_iter().flatten()
 }
 
-/// A search answer's songs, albums, artists and playlists, in YouTube's order: a filtered search's
-/// shelf, or an unfiltered one's top result and the items after it, one per section.
 /// The searches YouTube Music suggests for what was typed, best first.
 pub(crate) fn suggestions(v: &Value) -> Vec<String> {
-    let sections = v["contents"].as_array().into_iter().flatten();
-    let rows = sections.flat_map(|s| s["searchSuggestionsSectionRenderer"]["contents"].as_array().into_iter().flatten());
-    rows.filter_map(|r| r["searchSuggestionRenderer"]["navigationEndpoint"]["searchEndpoint"]["query"].as_str()).map(String::from).collect()
+    sections(v, "/contents").flat_map(|section| {
+        let direct = sections(section, "/searchSuggestionsSectionRenderer/contents");
+        let shelves = sections(section, "/sectionListRenderer/contents")
+            .flat_map(|s| sections(s, "/musicShelfRenderer/contents"));
+        direct.chain(shelves)
+    }).filter_map(|row| str_at(row, "/searchSuggestionRenderer/navigationEndpoint/searchEndpoint/query"))
+        .map(String::from).collect()
 }
 
 /// Only profile links can be the video side of a split artist. Both kinds become
@@ -531,6 +533,8 @@ pub(crate) fn profile_ids(v: &Value) -> std::collections::HashSet<String> {
     ids
 }
 
+/// A search answer's songs, albums, artists and playlists, in YouTube's order: a filtered search's
+/// shelf, or an unfiltered one's top result and the items after it, one per section.
 pub(crate) fn search(v: &Value) -> SearchResults {
     let mut found = SearchResults::default();
     for s in sections(v, "/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents") {
