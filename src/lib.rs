@@ -541,7 +541,10 @@ impl InnerTube {
         let listed: Vec<Artist> = artists.iter().chain(&pictured).chain(&others).cloned().collect();
         let (linked, looked) = self.linked_channels(http, &listed).await;
         for list in [&mut artists, &mut pictured, &mut others] {
-            list.retain(|a| !linked.contains(&a.id));
+            list.retain(|a| !linked.iter().any(|(channel, _)| channel.id == a.id));
+        }
+        for (channel, artist) in &linked {
+            link::credit(&mut songs, channel, artist);
         }
         for a in pictured.iter_mut().filter(|a| a.thumbnail.is_none()) {
             a.thumbnail = looked.iter().find(|p| p.artist.id == a.id).and_then(|p| p.artist.thumbnail.clone());
@@ -574,13 +577,13 @@ impl InnerTube {
         Ok(artists)
     }
 
-    /// The ids of the channels among `found` that are the own channels of artists among `found`
-    /// ([`link`]), told from the first page of each of those named alike (four at most); and those pages.
-    async fn linked_channels<H: Http + Sync>(&self, http: &H, found: &[Artist]) -> (Vec<String>, Vec<ArtistPage>) {
+    /// The channels among `found` that are the own channels of artists among `found` ([`link`]), each
+    /// with its artist, told from the first page of each of those named alike (four at most); and those pages.
+    async fn linked_channels<H: Http + Sync>(&self, http: &H, found: &[Artist]) -> (Vec<(Artist, Artist)>, Vec<ArtistPage>) {
         let alike: Vec<&Artist> = found.iter().filter(|a| link::named_alike(a, found).next().is_some()).take(4).collect();
         let answers = join_all(alike.iter().map(|a| self.browse(http, &a.id)).collect()).await;
         let pages: Vec<ArtistPage> = answers.into_iter().zip(&alike).filter_map(|(v, a)| Some(parse::artist(&v.ok()?, &a.id))).collect();
-        let linked = pages.iter().filter(|c| pages.iter().any(|a| link::is_channel_of(a, c))).map(|c| c.artist.id.clone()).collect();
+        let linked = pages.iter().filter_map(|c| Some((c.artist.clone(), pages.iter().find(|a| link::is_channel_of(a, c))?.artist.clone()))).collect();
         (linked, pages)
     }
 
@@ -1592,6 +1595,11 @@ pub(crate) mod tests {
             ready(InnerTube::default().search(&fake, "Mahpra")).unwrap().artists.iter().any(|a| a.id == CHANNEL)
         };
         assert!(!searched(MAPHRA_VIDEO), "her channel");
+        let (artist, channel) = maphra(MAPHRA_VIDEO);
+        let fake = Fake::answering(&[(200, &fixture("search_typo_all")), (200, &fixture("search_typo_songs")), (200, "{}"), (200, &fixture("search_typo_artists")), (200, &artist), (200, &channel), (200, &fixture("queue"))]);
+        let found = ready(InnerTube::default().search(&fake, "Mahpra")).unwrap();
+        assert!(found.songs.iter().flat_map(|s| &s.artists).all(|a| a.id != CHANNEL), "its videos are hers");
+        assert!(found.songs.iter().any(|s| s.artists.iter().any(|a| a.id == "UCDRpiXyw9PHsm_YS0wOqRcQ")));
         assert!(searched("Something else"), "a channel only named alike");
     }
 
