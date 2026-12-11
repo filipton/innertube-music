@@ -17,8 +17,8 @@ mod parse;
 mod player;
 
 use std::future::Future;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -154,8 +154,22 @@ macro_rules! reply {
     ($($part:expr),+) => { concat!("responseContext(visitorData,serviceTrackingParams),", $($part),+) };
 }
 
+macro_rules! column_text {
+    () => { concat!(
+        "text(runs(text,navigationEndpoint(watchEndpoint(videoId,watchEndpointMusicSupportedConfigs(watchEndpointMusicConfig(musicVideoType))),",
+        "browseEndpoint(browseId,browseEndpointContextSupportedConfigs(browseEndpointContextMusicConfig(pageType))))))"
+    ) };
+}
+
 macro_rules! rows {
-    () => { "musicResponsiveListItemRenderer(playlistItemData,flexColumns,fixedColumns,thumbnail,badges,navigationEndpoint,overlay,menu(menuRenderer(topLevelButtons(likeButtonRenderer(likeStatus)))))" };
+    () => { concat!(
+        "musicResponsiveListItemRenderer(playlistItemData,flexColumns(musicResponsiveListItemFlexColumnRenderer(", column_text!(), ")),",
+        "fixedColumns(musicResponsiveListItemFixedColumnRenderer(", column_text!(), ")),",
+        "thumbnail(musicThumbnailRenderer(thumbnail(thumbnails(url)))),badges,navigationEndpoint,",
+        "overlay(musicItemThumbnailOverlayRenderer(content(musicPlayButtonRenderer(playNavigationEndpoint(",
+        "watchEndpoint(watchEndpointMusicSupportedConfigs(watchEndpointMusicConfig(musicVideoType)))))))),",
+        "menu(menuRenderer(topLevelButtons(likeButtonRenderer(likeStatus)))))"
+    ) };
 }
 
 macro_rules! video_items {
@@ -171,6 +185,10 @@ const QUEUE_FIELDS: &str = reply!(
     "playlistPanelVideoWrapperRenderer(primaryRenderer(playlistPanelVideoRenderer(videoId,title,lengthText,longBylineText,shortBylineText,badges)))))"
 );
 const VIDEO_FIELDS: &str = reply!("onResponseReceivedActions(reloadContinuationItemsCommand(", video_items!(), "),appendContinuationItemsAction(", video_items!(), "))");
+const RECORD_FIELDS: &str = reply!(
+    "contents(twoColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(musicResponsiveHeaderRenderer,musicEditablePlaylistDetailHeaderRenderer))))),",
+    "secondaryContents(sectionListRenderer(contents(musicShelfRenderer(contents(", rows!(), ")),musicPlaylistShelfRenderer(contents(continuationItemRenderer,", rows!(), ")))))))"
+);
 const PLAYLIST_MORE_FIELDS: &str = reply!("onResponseReceivedActions(appendContinuationItemsAction(continuationItems(continuationItemRenderer,", rows!(), ")))");
 const SEARCH_FIELDS: &str = reply!(
     "contents(tabbedSearchResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(",
@@ -414,10 +432,29 @@ pub enum Rotated {
     TooSoon,
 }
 
+/// Adjacent searches often need the same first pages to tell an artist from a channel.
+#[derive(Default)]
+struct ArtistLookups {
+    pages: std::collections::VecDeque<(Instant, Arc<ArtistPage>)>,
+    generation: u64,
+}
+
+impl ArtistLookups {
+    fn clear(&mut self) {
+        self.pages.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn get(&self, id: &str) -> Option<Arc<ArtistPage>> {
+        self.pages.iter().rev().find(|(at, page)| page.artist.id == id && at.elapsed() < Duration::from_secs(120)).map(|(_, p)| Arc::clone(p))
+    }
+}
+
 /// What a session's requests share: YouTube's visitor id, without which music videos answer "Sign in to
 /// confirm you're not a bot", learned from the first answer; and the account, when signed in.
 #[derive(Default)]
 pub struct InnerTube {
+    lookups: Mutex<ArtistLookups>,
     visitor: Mutex<Visitor>,
     account: Mutex<Option<Account>>,
     /// The page id of the channel served as; None for the account's own.
@@ -444,6 +481,7 @@ impl InnerTube {
     /// request on: the same visitor is served the same feeds.
     pub fn set_visitor(&self, id: Option<String>) {
         *lock(&self.visitor) = Visitor { id, new: false };
+        lock(&self.lookups).clear();
     }
 
     /// The visitor id YouTube gave since the last take, to be kept for the next session's
@@ -457,11 +495,13 @@ impl InnerTube {
     /// call finds out whether YouTube takes them.
     pub fn set_cookies(&self, cookies: Option<Cookies>) {
         *lock(&self.account) = cookies.map(|cookies| Account { cookies, changed: false });
+        lock(&self.lookups).clear();
     }
 
     /// Serves the session as the account's channel with `page_id` ([`Channel::page_id`]); None for its own.
     pub fn set_channel(&self, page_id: Option<String>) {
         *lock(&self.channel) = page_id;
+        lock(&self.lookups).clear();
     }
 
     /// The session's cookies as they are now; None when signed out.
@@ -613,48 +653,78 @@ impl InnerTube {
             }
             Ok(parse::search(&self.search_page(http, query, filter).await?))
         };
-        let Ok([all, s, al, ar]) = <[_; 4]>::try_from(join_all(vec![ask(EVERY_KIND), ask(SONGS), ask(ALBUMS), ask(ARTISTS)]).await) else { unreachable!("four filters") };
-        let (all, s, al, ar) = (all?, s?, al?, ar?);
+        // Start all filters together. Only the first two are needed to ask for song lengths.
+        let mut tracks = std::pin::pin!(both(ask(EVERY_KIND), ask(SONGS)));
+        let mut other = std::pin::pin!(both(ask(ALBUMS), ask(ARTISTS)));
+        let mut ready = None;
+        let (all, s) = std::future::poll_fn(|cx| {
+            let pair = tracks.as_mut().poll(cx);
+            if ready.is_none() {
+                if let std::task::Poll::Ready(pair) = other.as_mut().poll(cx) {
+                    ready = Some(pair);
+                }
+            }
+            pair
+        }).await;
+        let (all, s) = (all?, s?);
         // YouTube Music's songs lead, in the whole search's order; music videos and uploads follow, still found.
         let mut songs = merged(all.songs, s.songs, |s| &s.video_id);
         songs.sort_by_key(|x| x.video);
-        // YouTube's artists in its order, then every artist and profile a found song credits: YouTube's
-        // list misses them when the query is misspelled, and never lists a profile that only uploads
-        // videos. Those the first song credits or named as the query, give or take a typo, come first of
-        // these, with their pages' pictures.
-        let mut artists = merged(all.artists, ar.artists, |a| &a.id);
-        let leading: Vec<String> = songs.first().map(|s| s.artists.iter().map(|a| a.id.clone()).collect()).unwrap_or_default();
-        let unlisted = credited(&songs).into_iter().filter(|a| !artists.iter().any(|b| b.id == a.id));
-        let (mut pictured, mut others): (Vec<Artist>, Vec<Artist>) = unlisted.partition(|a| leading.contains(&a.id) || close(query, &a.name));
-        // An artist's own channel is the artist to whoever searches: its videos are the artist's.
-        let listed: Vec<Artist> = artists.iter().chain(&pictured).chain(&others).cloned().collect();
-        let albums = if tracks_only { Vec::new() } else { merged(all.albums, al.albums, |a| &a.id) };
-        let mut found = SearchResults { songs, albums, artists: Vec::new(), playlists: all.playlists };
-        // The queue needs only video ids. Artist credits can change while it is in flight.
-        let ids = missing_ids(found.songs.iter());
-        let credits = async {
-            let (linked, looked) = self.linked_channels(http, &listed).await;
-            for list in [&mut artists, &mut pictured, &mut others] {
-                list.retain(|a| !linked.iter().any(|(channel, _)| channel.id == a.id));
+        let ids = missing_ids(songs.iter());
+        let listings = async {
+            let (al, ar) = match ready {
+                Some(answers) => answers,
+                None => other.await,
+            };
+            let (al, ar) = (al?, ar?);
+            // YouTube's artists in its order, then every artist and profile a found song credits: YouTube's
+            // list misses them when the query is misspelled, and never lists a profile that only uploads
+            // videos. Those the first song credits or named as the query, give or take a typo, come first of
+            // these, with their pages' pictures.
+            let mut artists = merged(all.artists, ar.artists, |a| &a.id);
+            let leading: Vec<String> = songs.first().map(|s| s.artists.iter().map(|a| a.id.clone()).collect()).unwrap_or_default();
+            let unlisted = credited(&songs).into_iter().filter(|a| !artists.iter().any(|b| b.id == a.id));
+            let (mut pictured, mut others): (Vec<Artist>, Vec<Artist>) = unlisted.partition(|a| leading.contains(&a.id) || close(query, &a.name));
+            // An artist's own channel is the artist to whoever searches: its videos are the artist's.
+            let listed: Vec<Artist> = artists.iter().chain(&pictured).chain(&others).cloned().collect();
+            let albums = if tracks_only { Vec::new() } else { merged(all.albums, al.albums, |a| &a.id) };
+            let mut found = SearchResults { songs, albums, artists: Vec::new(), playlists: all.playlists };
+            let alike: Vec<_> = listed.iter().filter(|a| link::named_alike(a, &listed).next().is_some()).take(4).collect();
+            // Full pages already supply the pictures of the artists being matched.
+            let portraits = pictured.iter().filter(|a| !tracks_only && a.thumbnail.is_none() && !alike.iter().any(|b| b.id == a.id))
+                .map(|a| a.id.clone()).collect::<Vec<_>>();
+            let photos = join_all(portraits.iter().map(|id| self.artist_header(http, id)).collect());
+            let credits = async {
+                let (linked, looked) = self.linked_channels(http, &alike).await;
+                for list in [&mut artists, &mut pictured, &mut others] {
+                    list.retain(|a| !linked.iter().any(|(channel, _)| channel.id == a.id));
+                }
+                for (channel, artist) in &linked {
+                    link::credit(&mut found.songs, channel, artist);
+                }
+                for a in pictured.iter_mut().filter(|a| a.thumbnail.is_none()) {
+                    a.thumbnail = looked.iter().find(|p| p.artist.id == a.id).and_then(|p| p.artist.thumbnail.clone());
+                }
+                if let Search::All(first) = scope {
+                    first(&SearchResults { artists: artists.iter().chain(&pictured).chain(&others).cloned().collect(), ..found.clone() });
+                }
+            };
+            let ((), photos) = both(credits, photos).await;
+            for header in photos.into_iter().flatten() {
+                if let Some(artist) = pictured.iter_mut().find(|a| a.id == header.id) {
+                    artist.thumbnail = header.thumbnail;
+                }
             }
-            for (channel, artist) in &linked {
-                link::credit(&mut found.songs, channel, artist);
+            if !tracks_only {
+                artists.extend(pictured);
+                artists.extend(others);
+                found.artists = artists;
             }
-            for a in pictured.iter_mut().filter(|a| a.thumbnail.is_none()) {
-                a.thumbnail = looked.iter().find(|p| p.artist.id == a.id).and_then(|p| p.artist.thumbnail.clone());
-            }
-            if let Search::All(first) = scope {
-                first(&SearchResults { artists: artists.iter().chain(&pictured).chain(&others).cloned().collect(), ..found.clone() });
-                self.fill_pictures(http, &mut pictured).await;
-            }
+            Ok::<_, Error<H::Error>>(found)
         };
-        let ((), details) = both(credits, self.details(http, ids)).await;
+        let (found, details) = both(listings, self.details(http, ids)).await;
+        let mut found = found?;
         apply_details(&mut found.songs, details);
-        if !tracks_only {
-            artists.extend(pictured);
-            artists.extend(others);
-            found.artists = artists;
-        }
         Ok(found)
     }
 
@@ -677,12 +747,29 @@ impl InnerTube {
         Ok(artists)
     }
 
-    /// The channels among `found` that are the own channels of artists among `found` ([`link`]), each
-    /// with its artist, told from the first page of each of those named alike (four at most); and those pages.
-    async fn linked_channels<H: Http + Sync>(&self, http: &H, found: &[Artist]) -> (Vec<(Artist, Artist)>, Vec<ArtistPage>) {
-        let alike: Vec<&Artist> = found.iter().filter(|a| link::named_alike(a, found).next().is_some()).take(4).collect();
-        let answers = join_all(alike.iter().map(|a| self.artist_page(http, &a.id)).collect()).await;
-        let pages: Vec<ArtistPage> = answers.into_iter().zip(&alike).filter_map(|(v, a)| Some(parse::artist(&v.ok()?, &a.id))).collect();
+    async fn lookup_artist<H: Http + Sync>(&self, http: &H, id: &str) -> Option<Arc<ArtistPage>> {
+        let generation = {
+            let recent = lock(&self.lookups);
+            if let Some(page) = recent.get(id) {
+                return Some(page);
+            }
+            recent.generation
+        };
+        let page = Arc::new(parse::artist(&self.artist_page(http, id).await.ok()?, id));
+        let mut recent = lock(&self.lookups);
+        if recent.generation == generation && !page.artist.name.is_empty() {
+            if recent.pages.len() == 32 {
+                recent.pages.pop_front();
+            }
+            recent.pages.push_back((Instant::now(), Arc::clone(&page)));
+        }
+        Some(page)
+    }
+
+    /// The matching channels and their artists, with the first pages that identified them.
+    async fn linked_channels<H: Http + Sync>(&self, http: &H, alike: &[&Artist]) -> (Vec<(Artist, Artist)>, Vec<Arc<ArtistPage>>) {
+        let answers = join_all(alike.iter().map(|a| self.lookup_artist(http, &a.id)).collect()).await;
+        let pages: Vec<_> = answers.into_iter().flatten().collect();
         let linked = pages.iter().filter_map(|c| Some((c.artist.clone(), pages.iter().find(|a| link::is_channel_of(a, c))?.artist.clone()))).collect();
         (linked, pages)
     }
@@ -727,14 +814,19 @@ impl InnerTube {
         self.call(&WEB_REMIX, http, "browse", json!({ "browseId": id })).await
     }
 
+    /// Album and playlist pages share a header and a shelf of tracks.
+    async fn record<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Value, H::Error> {
+        self.masked(WEB_REMIX, http, "browse", json!({ "browseId": id }), RECORD_FIELDS).await
+    }
+
     /// Album `id` (`MPREb_...`) and its songs. A track YouTube lists as its music video is the album's
     /// song where the album's own playlist (one request, asked only then) has it: the video's sound and
     /// length are not the record's, so its lyrics and analysis would not fit it.
     pub async fn album<H: Http + Sync>(&self, http: &H, id: &str) -> Result<AlbumPage, H::Error> {
-        let v = self.browse(http, id).await?;
+        let v = self.record(http, id).await?;
         let mut page = parse::album(&v, id);
         let (Some(list), true) = (parse::album_playlist(&v), page.songs.iter().any(|s| s.video)) else { return Ok(page) };
-        let Ok(answer) = self.browse(http, &format!("VL{list}")).await else { return Ok(page) };
+        let Ok(answer) = self.record(http, &format!("VL{list}")).await else { return Ok(page) };
         let (listed, _) = parse::playlist(&answer, list);
         for s in page.songs.iter_mut().filter(|s| s.video) {
             if let Some(song) = song_of_video(s, &listed.songs) {
@@ -754,6 +846,9 @@ impl InnerTube {
 
     /// The artist's name and picture in one request, even on a channel with hundreds of uploads.
     pub async fn artist_header<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Artist, H::Error> {
+        if let Some(page) = lock(&self.lookups).get(id) {
+            return Ok(page.artist.clone());
+        }
         let v = self.masked(WEB_REMIX, http, "browse", json!({ "browseId": id }), ARTIST_FIELDS).await?;
         Ok(parse::artist(&v, id).artist)
     }
@@ -870,7 +965,7 @@ impl InnerTube {
     /// asked, so a long playlist can be shown before it all comes: its pages come one after another, each a
     /// request. A playlist of one page comes whole, without `part`.
     pub async fn playlist_in_parts<H: Http + Sync>(&self, http: &H, id: &str, mut part: impl FnMut(&PlaylistPage)) -> Result<PlaylistPage, H::Error> {
-        let (mut page, mut next) = parse::playlist(&self.browse(http, id).await?, id);
+        let (mut page, mut next) = parse::playlist(&self.record(http, id).await?, id);
         for _ in 1..PLAYLIST_PAGES {
             let Some(token) = next.take() else { break };
             part(&page);
@@ -880,19 +975,6 @@ impl InnerTube {
         }
         self.fill_lengths(http, &mut page.songs).await;
         Ok(page)
-    }
-
-    /// Gives `artists` without a picture the one their pages show, asked side by side. Best effort:
-    /// unanswered, they stay without.
-    async fn fill_pictures<H: Http + Sync>(&self, http: &H, artists: &mut [Artist]) {
-        let mut missing: Vec<&mut Artist> = artists.iter_mut().filter(|a| a.thumbnail.is_none()).collect();
-        let ids: Vec<String> = missing.iter().map(|a| a.id.clone()).collect();
-        let pages = join_all(ids.iter().map(|id| self.artist_header(http, id)).collect()).await;
-        for (artist, page) in missing.iter_mut().zip(pages) {
-            if let Ok(header) = page {
-                artist.thumbnail = header.thumbnail;
-            }
-        }
     }
 
     /// Gives `songs` whose rows show no length (Home's, a mix's, an unfiltered search's, an artist's) theirs, from one `music/get_queue`. Best
@@ -1653,6 +1735,12 @@ pub(crate) mod tests {
         assert_eq!(held.asked(InnerTube::default().search(&held, "q")), 4);
     }
 
+    #[test]
+    fn song_lengths_start_before_slow_album_and_artist_filters_finish() {
+        let held = Holding::after(vec![ok("search_typo_all"), ok("search_typo_songs")]);
+        assert_eq!(held.asked(InnerTube::default().search(&held, "Mahpra")), 5);
+    }
+
     /// The queue and the artist pages can all be in flight together.
     #[test]
     fn a_search_asks_the_pages_of_artists_named_alike_together() {
@@ -1661,6 +1749,22 @@ pub(crate) mod tests {
         assert_eq!(held.asked(InnerTube::default().search(&held, "Mahpra")), 4 + 2 + 1, "both artists and the queue");
         let held = Holding::after([searched(), vec![ok("artist"), ok("artist_channel")]].concat());
         assert_eq!(held.asked(InnerTube::default().search(&held, "Mahpra")), 4 + 2 + 1, "no extra lookups for the same pictures");
+    }
+
+    #[test]
+    fn related_searches_share_artist_lookups_until_the_channel_changes() {
+        let answers = || [ok("search_typo_all"), ok("search_typo_songs"), ok("search_albums"), ok("search_typo_artists")];
+        let first = answers().into_iter().chain([ok("artist"), ok("artist_channel"), ok("queue")]);
+        let fake = Fake::with(first.chain(answers()).chain([ok("queue")]).collect());
+        let api = InnerTube::default();
+        let one = ready(api.search(&fake, "mahpr")).unwrap();
+        let two = ready(api.search(&fake, "mahpra")).unwrap();
+        let pages = || fake.asked().iter().filter(|r| r.url.contains("/browse?")).count();
+        assert_eq!(pages(), 2);
+        assert_eq!(one.songs, two.songs);
+        api.set_channel(Some("different".into()));
+        let held = Holding::after(answers().into());
+        assert_eq!(held.asked(api.search(&held, "mahpra")), 7);
     }
 
     /// An artist's page and her own channel's, from the fixtures: Maphra's releases and MAPHRA's videos,
