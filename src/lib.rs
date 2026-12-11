@@ -514,6 +514,14 @@ impl ArtistLookups {
     }
 }
 
+/// Suggested queries and the matching music on the same response.
+#[derive(Clone)]
+pub struct Suggestions {
+    pub queries: Vec<String>,
+    matches: SearchResults,
+    query: String,
+}
+
 /// What a session's requests share: YouTube's visitor id, without which music videos answer "Sign in to
 /// confirm you're not a bot", learned from the first answer; and the account, when signed in.
 #[derive(Default)]
@@ -702,7 +710,8 @@ impl InnerTube {
     pub async fn search_progressive<H: Http + Sync>(&self, http: &H, query: &str, preview: impl FnOnce(SearchResults)) -> Result<SearchResults, H::Error> {
         let mut full = std::pin::pin!(self.search(http, query));
         let mut early = std::pin::pin!(async {
-            if let Some(found) = self.search_preview(http, query).await {
+            let Ok(page) = self.search_suggestions(http, query).await else { return };
+            if let Some(found) = self.search_preview(http, page).await {
                 preview(found);
             }
         });
@@ -716,11 +725,19 @@ impl InnerTube {
         }).await
     }
 
-    async fn search_preview<H: Http + Sync>(&self, http: &H, query: &str) -> Option<SearchResults> {
-        let answer = self.suggestion_page(http, query).await.ok()?;
-        let mut found = parse::suggested_results(&answer, query);
+    /// One request for both typeahead and the initial music rows. Call
+    /// [`Self::search_preview`] to fill in missing durations before showing songs.
+    pub async fn search_suggestions<H: Http + Sync>(&self, http: &H, query: &str) -> Result<Suggestions, H::Error> {
+        let answer = self.suggestion_page(http, query).await?;
+        Ok(Suggestions { queries: parse::suggestions(&answer), matches: parse::suggested_results(&answer, query), query: query.into() })
+    }
+
+    /// The usable matches from a suggestion page, with a spelling correction or song
+    /// lengths fetched only when the page has no ready matches.
+    pub async fn search_preview<H: Http + Sync>(&self, http: &H, page: Suggestions) -> Option<SearchResults> {
+        let mut found = page.matches;
         if found == SearchResults::default() {
-            let name = corrected_name(query, &parse::suggestions(&answer))?;
+            let name = corrected_name(&page.query, &page.queries)?;
             let retry = self.suggestion_page(http, &name).await.ok()?;
             found = parse::suggested_results(&retry, &name);
             found.artists.retain(|a| link::same_name(&a.name, &name));
