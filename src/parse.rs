@@ -496,15 +496,51 @@ fn sections<'a>(v: &'a Value, pointer: &str) -> impl Iterator<Item = &'a Value> 
     v.pointer(pointer).and_then(Value::as_array).into_iter().flatten()
 }
 
-/// The searches YouTube Music suggests for what was typed, best first.
-pub(crate) fn suggestions(v: &Value) -> Vec<String> {
+fn suggestion_rows(v: &Value) -> impl Iterator<Item = &Value> {
     sections(v, "/contents").flat_map(|section| {
         let direct = sections(section, "/searchSuggestionsSectionRenderer/contents");
         let shelves = sections(section, "/sectionListRenderer/contents")
             .flat_map(|s| sections(s, "/musicShelfRenderer/contents"));
         direct.chain(shelves)
-    }).filter_map(|row| str_at(row, "/searchSuggestionRenderer/navigationEndpoint/searchEndpoint/query"))
+    })
+}
+
+/// The searches YouTube Music suggests for what was typed, best first.
+pub(crate) fn suggestions(v: &Value) -> Vec<String> {
+    suggestion_rows(v).filter_map(|row| str_at(row, "/searchSuggestionRenderer/navigationEndpoint/searchEndpoint/query"))
         .map(String::from).collect()
+}
+
+/// Suggested searches also include a few actual results. Require every word, allowing
+/// the last one to be unfinished. A matching artist alone cannot answer a song query.
+pub(crate) fn suggested_results(v: &Value, query: &str) -> SearchResults {
+    let mut found = SearchResults::default();
+    let query = crate::link::words(query);
+    let mut terms = query.split_whitespace();
+    let Some(last) = terms.next_back() else { return found };
+    let matches = |title: &str, artist: &str| {
+        let words = crate::link::words(&format!("{title} {artist}"));
+        words.split_whitespace().any(|w| w.starts_with(last)) && terms.clone().all(|q| words.split_whitespace().any(|w| w == q))
+    };
+    let profiles = profile_ids(v);
+    let official = |links: &[ArtistLink]| !links.iter().any(|a| profiles.contains(&a.id));
+    let mut seen = std::collections::HashSet::new();
+    for row in suggestion_rows(v).filter_map(|r| r.get("musicResponsiveListItemRenderer")) {
+        if row["isPlayable"] == false || row["musicItemRendererDisplayPolicy"] == "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT" {
+            continue;
+        }
+        match list_item(row, true) {
+            Some(Item::Artist(a)) if !profiles.contains(&a.id) && matches(&a.name, "") && seen.insert(a.id.clone()) => found.artists.push(a),
+            Some(Item::Album(a)) if !a.title.trim().is_empty() && official(&a.artists) && matches(&a.title, &a.artist) && seen.insert(a.id.clone()) => found.albums.push(a),
+            Some(Item::Song(s)) if !s.video && !s.live && !s.title.trim().is_empty() && official(&s.artists)
+                && matches(&s.title, &s.artist) && seen.insert(s.video_id.clone()) => found.songs.push(s),
+            _ => continue,
+        }
+        if seen.len() == 5 {
+            break;
+        }
+    }
+    found
 }
 
 /// Only profile links can be the video side of a split artist. Both kinds become
@@ -789,9 +825,16 @@ fn song_of_pair(item: &Value) -> Option<&Value> {
 /// The songs a `music/get_queue` answer gives for the videos asked; a video with an audio-only twin
 /// comes wrapped, its own first.
 pub(crate) fn queue(v: &Value) -> Vec<Song> {
+    queue_rows(v).filter_map(panel_video).collect()
+}
+
+fn queue_rows(v: &Value) -> impl Iterator<Item = &Value> {
     sections(v, "/queueDatas")
         .filter_map(|q| q.pointer("/content/playlistPanelVideoRenderer").or_else(|| q.pointer("/content/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer")))
-        .filter_map(panel_video)
+}
+
+pub(crate) fn preview_queue(v: &Value) -> Vec<Song> {
+    queue_rows(v).filter(|row| row["isPlayable"] != false).filter_map(panel_video)
         .collect()
 }
 

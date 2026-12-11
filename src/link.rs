@@ -111,7 +111,7 @@ pub(crate) fn same_name(a: &str, b: &str) -> bool {
 }
 
 /// `title`'s words in lowercase, each between spaces: " kill or be killed ".
-fn words(title: &str) -> String {
+pub(crate) fn words(title: &str) -> String {
     let mut out = String::from(" ");
     for w in title.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
         out.push_str(&w.to_lowercase());

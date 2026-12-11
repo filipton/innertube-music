@@ -383,6 +383,33 @@ fn credited(songs: &[Song]) -> Vec<Artist> {
     links.map(|a| Artist { id: a.id.clone(), name: a.name.clone(), thumbnail: None }).collect()
 }
 
+/// A single swapped pair in a name, corroborated by two suggested searches.
+fn corrected_name(query: &str, suggestions: &[String]) -> Option<String> {
+    let mut letters: Vec<_> = query.trim().to_lowercase().chars().collect();
+    if letters.len() < 5 || !letters.iter().all(|c| c.is_alphanumeric()) {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut corrected = None;
+    for name in suggestions.iter().filter_map(|s| s.split_whitespace().next()) {
+        let name = name.to_lowercase();
+        let Some(i) = letters.iter().copied().zip(name.chars()).position(|(a, b)| a != b) else { continue };
+        if i + 1 == letters.len() {
+            continue;
+        }
+        letters.swap(i, i + 1);
+        let swapped = letters.iter().copied().eq(name.chars());
+        letters.swap(i, i + 1);
+        if swapped && !seen.insert(name.clone()) {
+            if corrected.as_ref().is_some_and(|other| other != &name) {
+                return None;
+            }
+            corrected = Some(name);
+        }
+    }
+    corrected
+}
+
 /// Whether `name` is `query` with at most one edit (two from eight letters on; none below four),
 /// ignoring case, spaces and punctuation.
 fn close(query: &str, name: &str) -> bool {
@@ -668,6 +695,49 @@ impl InnerTube {
     /// then, side by side too, the lengths the unfiltered rows do not show and the added artists' pictures.
     pub async fn search<H: Http + Sync>(&self, http: &H, query: &str) -> Result<SearchResults, H::Error> {
         self.search_in_parts(http, query, |_| {}).await
+    }
+
+    /// Runs [`InnerTube::search`] alongside a best-effort preview from YouTube Music's
+    /// suggestions. The full search wins ties and never waits for the preview.
+    pub async fn search_progressive<H: Http + Sync>(&self, http: &H, query: &str, preview: impl FnOnce(SearchResults)) -> Result<SearchResults, H::Error> {
+        let mut full = std::pin::pin!(self.search(http, query));
+        let mut early = std::pin::pin!(async {
+            if let Some(found) = self.search_preview(http, query).await {
+                preview(found);
+            }
+        });
+        let mut done = None;
+        std::future::poll_fn(|cx| {
+            let result = full.as_mut().poll(cx);
+            if result.is_pending() {
+                advance(early.as_mut(), &mut done, cx);
+            }
+            result
+        }).await
+    }
+
+    async fn search_preview<H: Http + Sync>(&self, http: &H, query: &str) -> Option<SearchResults> {
+        let answer = self.suggestion_page(http, query).await.ok()?;
+        let mut found = parse::suggested_results(&answer, query);
+        if found == SearchResults::default() {
+            let name = corrected_name(query, &parse::suggestions(&answer))?;
+            let retry = self.suggestion_page(http, &name).await.ok()?;
+            found = parse::suggested_results(&retry, &name);
+            found.artists.retain(|a| link::same_name(&a.name, &name));
+            if found.artists.len() != 1 {
+                return None;
+            }
+        }
+        // Ready artists and albums can appear without waiting for song lengths.
+        let ids: Vec<_> = found.songs.iter().filter(|s| s.duration == 0).map(|s| &s.video_id).collect();
+        if found.artists.is_empty() && found.albums.is_empty() && !ids.is_empty() {
+            let client = Client { fields: Some(QUEUE_FIELDS), ..WEB_REMIX };
+            if let Ok(queue) = self.call_once(&client, http, "music/get_queue", json!({ "videoIds": ids })).await {
+                apply_details(&mut found.songs, &parse::preview_queue(&queue));
+            }
+        }
+        found.songs.retain(|s| s.duration > 0 && !s.live);
+        (found != SearchResults::default()).then_some(found)
     }
 
     /// [`InnerTube::search`], with `first` given what the first requests found, while lengths and pictures
@@ -1103,8 +1173,11 @@ impl InnerTube {
 
     /// The searches YouTube Music suggests for `typed`, best first: one quick request.
     pub async fn suggestions<H: Http + Sync>(&self, http: &H, typed: &str) -> Result<Vec<String>, H::Error> {
-        let answer = self.call(&WEB_REMIX, http, "music/get_search_suggestions", json!({ "input": typed })).await?;
-        Ok(parse::suggestions(&answer))
+        Ok(parse::suggestions(&self.suggestion_page(http, typed).await?))
+    }
+
+    async fn suggestion_page<H: Http + Sync>(&self, http: &H, typed: &str) -> Result<Value, H::Error> {
+        self.call(&WEB_REMIX, http, "music/get_search_suggestions", json!({ "input": typed })).await
     }
 
     /// A song's radio queue, without resolving or fetching any audio.
@@ -1617,6 +1690,129 @@ pub(crate) mod tests {
         assert_eq!(parse::suggestions(&answer), ["pink floyd", "pink floyd time"]);
     }
 
+    async fn yield_once() {
+        let mut pending = true;
+        std::future::poll_fn(|cx| {
+            if std::mem::take(&mut pending) {
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        }).await;
+    }
+
+    /// Full search answers on the second poll. A missing preview response stays pending.
+    struct Progressive {
+        full: Fake,
+        preview: Fake,
+    }
+
+    impl Progressive {
+        fn new(answers: &[(u16, &str)]) -> Self {
+            Self {
+                full: Fake::answering(&[(200, "{}"), (200, "{}"), (200, &fixture("search_albums")), (200, "{}")]),
+                preview: Fake::answering(answers),
+            }
+        }
+
+        fn run(&self, query: &str) -> (Option<SearchResults>, SearchResults) {
+            let api = InnerTube::default();
+            let preview = std::cell::Cell::new(None);
+            let mut search = std::pin::pin!(api.search_progressive(self, query, |p| preview.set(Some(p))));
+            assert!(search.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+            assert_eq!(self.full.asked().len(), 4);
+            let early = preview.take();
+            let result = ready(search).unwrap();
+            assert!(preview.take().is_none(), "late preview");
+            (early, result)
+        }
+    }
+
+    impl Http for Progressive {
+        type Error = ();
+
+        async fn send(&self, request: Request) -> std::result::Result<Response, ()> {
+            if request.url.contains("/search?") {
+                let response = self.full.send(request).await;
+                yield_once().await;
+                return response;
+            }
+            match self.preview.send(request).await {
+                Ok(response) => Ok(response),
+                Err(()) => std::future::pending().await,
+            }
+        }
+    }
+
+    #[test]
+    fn progressive_search_previews_real_rows_then_returns_the_usual_search() {
+        let queue = json!({"queueDatas": [
+            {"content": {"playlistPanelVideoRenderer": {"videoId": "Ey8gm1W-e1Y", "title": {"runs": [{"text": "Another Brick"}]},
+                "isPlayable": false, "lengthText": {"runs": [{"text": "3:59"}]}}}},
+            {"content": {"playlistPanelVideoRenderer": {"videoId": "80LhtHY_fHw", "title": {"runs": [{"text": "Time"}]},
+                "lengthText": {"runs": [{"text": "6:53"}]}}}}
+        ]});
+        let artist = Progressive::new(&[(200, &fixture("suggestions"))]);
+        let (preview, result) = artist.run("pink flo");
+        let found = preview.unwrap();
+        assert_eq!(found.artists[0].id, "UCO6LS_5W7vqG9mALDNzSFug");
+        assert_eq!(found.albums[0].id, "MPREb_tc3z4MYeOpY");
+        assert!(found.songs.is_empty());
+        assert_eq!(artist.preview.asked().len(), 1, "an artist is ready without a duration request");
+        let http = Progressive::new(&[(200, &fixture("suggestions")), (200, &queue.to_string())]);
+        let (preview, _) = http.run("Pink Floyd Time");
+        let found = preview.unwrap();
+        assert_eq!(found.songs.len(), 1);
+        assert_eq!((&*found.songs[0].video_id, found.songs[0].duration), ("80LhtHY_fHw", 413));
+        let requests = http.preview.asked();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].url.contains("/music/get_search_suggestions"));
+        assert!(requests[1].url.contains("/music/get_queue"));
+        assert_eq!(body(&requests[1])["videoIds"], json!(["80LhtHY_fHw"]));
+        assert_eq!(requests[1].header("X-Goog-FieldMask"), Some(QUEUE_FIELDS));
+        assert_eq!(result, ready(InnerTube::default().search(&Progressive::new(&[]).full, "pink flo")).unwrap());
+    }
+
+    #[test]
+    fn full_search_never_waits_for_a_preview_or_emits_an_empty_one() {
+        let suggestions = fixture("suggestions");
+        for (answers, count) in [
+            (vec![], 1), (vec![(503, "{}")], 1), (vec![(200, "{}")], 1),
+            (vec![(200, &suggestions)], 2), (vec![(200, &suggestions), (200, "{}")], 2),
+        ] {
+            let http = Progressive::new(&answers);
+            let (preview, result) = http.run("Pink Floyd Time");
+            assert!(preview.is_none());
+            let requests = http.preview.asked();
+            assert_eq!(requests.len(), count);
+            if let Some(queue) = requests.get(1) {
+                assert_eq!(body(queue)["videoIds"], json!(["80LhtHY_fHw"]));
+            }
+            assert!(!result.albums.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_repeated_spelling_can_find_the_artist_but_never_a_profile() {
+        let queries = ["ahpra", "mahpara doomed", "mahpara silence", "maphra bmth", "maphra metal"];
+        let rows = queries.map(|q| json!({"searchSuggestionRenderer": {"navigationEndpoint": {"searchEndpoint": {"query": q}}}}));
+        let typed = json!({"contents": [{"searchSuggestionsSectionRenderer": {"contents": rows}}]});
+        let artist = |id: &str, page: &str| json!({"musicResponsiveListItemRenderer": {
+            "navigationEndpoint": {"browseEndpoint": {"browseId": id, "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": page}}}},
+            "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Maphra"}]}}}]
+        }});
+        let profile = artist("UCaUbhZHASlYW9TlrKt1rLYg", "MUSIC_PAGE_TYPE_USER_CHANNEL");
+        let official = artist("UCDRpiXyw9PHsm_YS0wOqRcQ", "MUSIC_PAGE_TYPE_ARTIST");
+        for (rows, expected) in [(vec![&profile], None), (vec![&profile, &official, &official], Some("UCDRpiXyw9PHsm_YS0wOqRcQ"))] {
+            let answer = json!({"contents": [{"sectionListRenderer": {"contents": [{"musicShelfRenderer": {"contents": rows}}]}}]});
+            let http = Progressive::new(&[(200, &typed.to_string()), (200, &answer.to_string())]);
+            let (preview, _) = http.run("Mahpra");
+            assert_eq!(body(&http.preview.asked()[1])["input"], "maphra");
+            assert_eq!(preview.as_ref().map(|p| p.artists[0].id.as_str()), expected);
+        }
+    }
+
     #[test]
     fn radio_asks_for_related_tracks_without_audio() {
         let fake = Fake::answering(&[(200, &fixture("radio"))]);
@@ -1865,15 +2061,7 @@ pub(crate) mod tests {
             type Error = ();
             async fn send(&self, request: Request) -> std::result::Result<Response, ()> {
                 if request.url.contains("/browse") {
-                    let mut pending = true;
-                    std::future::poll_fn(|cx| {
-                        if std::mem::take(&mut pending) {
-                            cx.waker().wake_by_ref();
-                            std::task::Poll::Pending
-                        } else {
-                            std::task::Poll::Ready(())
-                        }
-                    }).await;
+                    yield_once().await;
                 }
                 self.0.send(request).await
             }
