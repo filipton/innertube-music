@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "YouTube Music over InnerTube without JavaScript: requests and parsers for search, browse, the home feed, a signed-in library and audio streams, with no HTTP client of its own"
+description = "YouTube Music over InnerTube with a caller-provided HTTP client. Standard playback needs no JavaScript."
 readme = "README.md"
 repository = "https://github.com/filipton/innertube-music"
 keywords = ["youtube-music", "innertube", "music"]
@@ -13,8 +13,16 @@ categories = ["api-bindings", "multimedia::audio"]
 [features]
 # `FIXTURES`: the folder of trimmed real answers the tests parse, for a dependent's own tests.
 fixtures = []
+premium = ["dep:oxc_allocator", "dep:oxc_ast", "dep:oxc_ast_visit", "dep:oxc_parser", "dep:oxc_span", "dep:rquickjs", "dep:url"]
 
 [dependencies]
+oxc_allocator = { version = "=0.75.0", optional = true }
+oxc_ast = { version = "=0.75.0", optional = true }
+oxc_ast_visit = { version = "=0.75.0", optional = true }
+oxc_parser = { version = "=0.75.0", default-features = false, optional = true }
+oxc_span = { version = "=0.75.0", optional = true }
+rquickjs = { version = "0.11", optional = true }
+url = { version = "2", optional = true }
 serde_json = "1"
 # SAPISIDHASH, the signed-in requests' Authorization.
 sha1_smol = "1"

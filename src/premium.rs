@@ -1,0 +1,373 @@
+//! Signed-in Music playback. Standard streams still go through `InnerTube::player`.
+mod script;
+#[cfg(test)]
+mod tests;
+
+use crate::{channel_list_request, lock, parse::LiteChannels, player, Client, Error, Format, Http, InnerTube, Request, Stream, WEB, WEB_REMIX};
+use script::Script;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use url::{form_urlencoded, Url};
+
+/// Keep one per session. A signed-in caller can save [Self::cached_player] in
+/// its local cache and restore it with [Self::from_cache] on the next launch.
+#[derive(Default)]
+pub struct Premium {
+    saved: Option<Prepared>,
+    failed: Option<Instant>,
+    mask_rejected: bool,
+    backups: VecDeque<(String, Backup)>,
+}
+
+// The caller can resolve the next song while the current one is opening.
+const PENDING: usize = 2;
+
+enum Backup {
+    // Invalidating the prepared player also drops its backups.
+    Ciphered(Value),
+    NeedsPlayer(Option<String>),
+}
+
+/// One per sign-in. An outstanding request can only update the account that started it.
+#[derive(Default)]
+pub(super) struct Plans {
+    lite: Mutex<Option<LiteChannels>>,
+}
+
+impl Plans {
+    pub(super) fn update(&self, answer: &Value) {
+        *lock(&self.lite) = Some(LiteChannels::from_switcher(answer));
+    }
+}
+
+impl InnerTube {
+    pub(super) fn plans(&self) -> Option<Arc<Plans>> {
+        lock(&self.account).as_ref().filter(|a| a.cookies.signed_in()).map(|a| Arc::clone(&a.plans))
+    }
+
+    async fn try_premium<H: Http + Sync>(&self, http: &H) -> bool {
+        let Some(plans) = self.plans() else { return false };
+        if let Some(lite) = lock(&plans.lite).as_ref() {
+            return !lite.contains(lock(&self.channel).as_deref());
+        }
+        // A channel list from the UI takes precedence over this best-effort lookup.
+        let answer = self.call_once(&WEB, http, "account/accounts_list", channel_list_request()).await;
+        if !self.plans().is_some_and(|current| Arc::ptr_eq(&current, &plans)) {
+            return false;
+        }
+        let mut cache = lock(&plans.lite);
+        let lite = cache.get_or_insert_with(|| answer.as_ref().map(LiteChannels::from_switcher).unwrap_or_default());
+        !lite.contains(lock(&self.channel).as_deref())
+    }
+}
+
+struct Prepared {
+    timestamp: u32,
+    program: String,
+    script: Option<Script>,
+}
+
+impl Prepared {
+    fn resolve(&mut self, media: &mut Media) -> bool {
+        if self.script.is_none() {
+            self.script = Script::load(&self.program);
+        }
+        self.script.as_ref().is_some_and(|js| media.transform(js))
+    }
+}
+
+const MUSIC_FIELDS: &str = concat!(
+    "responseContext(visitorData),playabilityStatus(status),playbackTracking(videostatsPlaybackUrl(baseUrl)),",
+    "streamingData(adaptiveFormats(itag,url,signatureCipher,mimeType,bitrate,contentLength),expiresInSeconds)"
+);
+const MAX_CACHE: usize = 512 * 1024;
+const MAX_SOURCE: usize = 4 * 1024 * 1024;
+const COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+/// Only the playing song and the next song can await a history report.
+#[derive(Default)]
+pub(super) struct PendingPlays {
+    generation: u64,
+    entries: VecDeque<Play>,
+}
+
+struct Play {
+    video: String,
+    address: String,
+    until: Instant,
+}
+
+impl PendingPlays {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn remember(&mut self, generation: u64, video: &str, answer: &Value) {
+        if self.generation != generation {
+            return;
+        }
+        let Some(address) = player::playback_address(answer) else { return };
+        let now = Instant::now();
+        let Some(until) = now.checked_add(player::expires_in(answer)) else { return };
+        self.entries.retain(|p| p.video != video && p.until > now);
+        if self.entries.len() == PENDING {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(Play { video: video.to_owned(), address: address.to_owned(), until });
+    }
+
+    pub(super) fn take(&mut self, video: &str) -> Option<String> {
+        let index = self.entries.iter().position(|p| p.video == video)?;
+        let play = self.entries.remove(index)?;
+        (Instant::now() < play.until).then_some(play.address)
+    }
+}
+
+impl Premium {
+    /// Restore the timestamp and source returned by [Self::cached_player].
+    /// The interpreter starts only if a stream needs it.
+    pub fn from_cache(timestamp: u32, program: String) -> Self {
+        let saved = (program.len() <= MAX_CACHE && timestamp != 0).then_some(Prepared { timestamp, program, script: None });
+        Self { saved, ..Self::default() }
+    }
+
+    /// The current player's timestamp and the declarations used for playback.
+    /// Discard the previous entry when this returns None.
+    pub fn cached_player(&self) -> Option<(u32, &str)> {
+        self.saved.as_ref().map(|p| (p.timestamp, p.program.as_str()))
+    }
+
+    /// Prefer Premium Opus, then Premium AAC. Any failure to resolve them
+    /// leaves the standard player in charge of the result.
+    pub async fn player<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> crate::Result<Stream, H::Error> {
+        if let Some(stream) = self.music(yt, http, video).await {
+            return Ok(stream);
+        }
+        yt.player(http, video).await
+    }
+
+    /// After a server refuses a Premium URL, try AAC if available, then the
+    /// standard player. Call again if the AAC URL also fails.
+    pub async fn fallback<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str, mut failed: Stream) -> crate::Result<Stream, H::Error> {
+        if !yt.try_premium(http).await {
+            self.backups.clear();
+            return yt.player(http, video).await;
+        }
+        if failed.format.itag == 774 {
+            if let Some(aac) = failed.formats.iter().find(|f| f.itag == 141) {
+                failed.format = aac.clone();
+                return Ok(failed);
+            }
+            if let Some(aac) = self.backup(yt, http, video, &failed).await {
+                return Ok(aac);
+            }
+        }
+        if matches!(failed.format.itag, 774 | 141) {
+            self.invalidate();
+        }
+        yt.player(http, video).await
+    }
+
+    async fn backup<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str, failed: &Stream) -> Option<Stream> {
+        let index = self.backups.iter().position(|(url, _)| url == &failed.format.url)?;
+        match self.backups.remove(index)?.1 {
+            Backup::Ciphered(aac) => {
+                let mut media = Media::parse(&aac)?;
+                if !self.saved.as_mut()?.resolve(&mut media) {
+                    return None;
+                }
+                let format = Format::audio(&aac, media.url)?;
+                return Some(Stream { formats: vec![format.clone()], format, expires_in: failed.expires_in });
+            }
+            Backup::NeedsPlayer(path) if self.saved.is_none() => self.learn(http, path.as_deref()).await?,
+            Backup::NeedsPlayer(_) => {}
+        }
+        // A direct Opus URL may have arrived before we knew the player's timestamp.
+        let answer = self.request(yt, http, video).await?;
+        self.stream(&answer, candidates(&answer, &[141]))
+    }
+
+    fn invalidate(&mut self) {
+        self.saved = None;
+        self.backups.clear();
+        self.failed = Some(Instant::now());
+    }
+
+    async fn music<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> Option<Stream> {
+        if self.failed.is_some_and(|t| t.elapsed() < COOLDOWN) || !yt.try_premium(http).await {
+            return None;
+        }
+        let answer = self.request(yt, http, video).await?;
+        let choices = candidates(&answer, &[774, 141]);
+        if choices.first()?.1.needs_script() && self.saved.is_none() {
+            if self.learn(http, asset(&answer)).await.is_none() {
+                self.invalidate();
+            } else if let Some(updated) = self.request(yt, http, video).await {
+                // Only the second response matches the newly learned timestamp.
+                if let Some(stream) = self.stream(&updated, candidates(&updated, &[774, 141])) {
+                    return Some(stream);
+                }
+            }
+            return self.stream(&answer, choices.into_iter().filter(|(_, media)| !media.needs_script()));
+        }
+        self.stream(&answer, choices)
+    }
+
+    fn stream<'a>(&mut self, answer: &Value, choices: impl IntoIterator<Item = (&'a Value, Media)>) -> Option<Stream> {
+        let mut formats: Vec<Format> = Vec::new();
+        for (f, mut media) in choices {
+            if media.needs_script() {
+                if let Some(opus) = formats.first() {
+                    let backup = match self.saved {
+                        Some(_) => Backup::Ciphered(f.clone()),
+                        None => Backup::NeedsPlayer(asset(answer).map(str::to_owned)),
+                    };
+                    self.backups.retain(|(url, _)| url != &opus.url);
+                    if self.backups.len() == PENDING {
+                        self.backups.pop_front();
+                    }
+                    self.backups.push_back((opus.url.clone(), backup));
+                    break;
+                }
+                let Some(player) = &mut self.saved else { continue };
+                if !player.resolve(&mut media) {
+                    self.invalidate();
+                    continue;
+                }
+            }
+            if let Some(format) = Format::audio(f, media.url) {
+                formats.push(format);
+            }
+        }
+        Some(Stream { format: formats.first()?.clone(), formats, expires_in: player::expires_in(answer) })
+    }
+
+    async fn request<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> Option<Value> {
+        let generation = lock(&yt.plays).generation;
+        let mut fields = json!({"videoId":video});
+        if let Some((timestamp, _)) = self.cached_player() {
+            fields["playbackContext"] = json!({"contentPlaybackContext":{"signatureTimestamp":timestamp}});
+        }
+        // A playback refusal alone says nothing about the health of the session.
+        let client = Client { fields: (!self.mask_rejected).then_some(MUSIC_FIELDS), ..WEB_REMIX };
+        let answer = match yt.call_once(&client, http, "player", fields.clone()).await {
+            Err(Error::Status(400)) if client.fields.is_some() => {
+                self.mask_rejected = true;
+                yt.call_once(&WEB_REMIX, http, "player", fields).await
+            }
+            result => result,
+        };
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(Error::Status(429)) => {
+                self.failed = Some(Instant::now());
+                return None;
+            }
+            Err(_) => return None,
+        };
+        if answer.pointer("/playabilityStatus/status")? != "OK" {
+            return None;
+        }
+        lock(&yt.plays).remember(generation, video, &answer);
+        Some(answer)
+    }
+
+    async fn learn<H: Http + Sync>(&mut self, http: &H, asset: Option<&str>) -> Option<()> {
+        let source = source(http, asset).await?;
+        let (timestamp, full) = script::program(&source)?;
+        let script = Script::load(&full)?;
+        // Exercise both branches before saving the reachable declarations.
+        script.apply("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz", "0123456789abcdef")?;
+        let program = script.prepared().filter(|s| s.len() <= MAX_CACHE)?;
+        self.saved = Some(Prepared { timestamp, program, script: None });
+        Some(())
+    }
+}
+
+fn candidates<'a>(answer: &'a Value, itags: &[u32]) -> Vec<(&'a Value, Media)> {
+    let Some(formats) = answer.pointer("/streamingData/adaptiveFormats").and_then(Value::as_array) else { return Vec::new() };
+    itags
+        .iter()
+        .filter_map(|&itag| {
+            formats.iter().filter(|f| f["itag"] == itag && f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/"))).find_map(|f| Some((f, Media::parse(f)?)))
+        })
+        .collect()
+}
+
+async fn get<H: Http + Sync>(http: &H, url: String, limit: usize) -> Option<String> {
+    let response = http.send(Request { url, ..Request::default() }).await.ok()?;
+    if response.status != 200 || response.body.len() > limit {
+        return None;
+    }
+    String::from_utf8(response.body).ok()
+}
+
+fn asset(answer: &Value) -> Option<&str> {
+    answer.pointer("/assets/js")?.as_str()?.strip_prefix("/s/player/")
+}
+
+async fn source<H: Http + Sync>(http: &H, asset: Option<&str>) -> Option<String> {
+    // Use the same web build for a player ID, even if a page advertises a different variant.
+    let api;
+    let path = match asset {
+        Some(path) => path,
+        None => {
+            api = get(http, "https://www.youtube.com/iframe_api".into(), 64 * 1024).await?.replace("\\/", "/");
+            api.split_once("/s/player/")?.1
+        }
+    };
+    let id = path.split_once('/')?.0;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return None;
+    }
+    get(http, format!("https://www.youtube.com/s/player/{id}/player_es6.vflset/en_US/base.js"), MAX_SOURCE).await
+}
+
+struct Media {
+    url: Url,
+    signature: Option<(String, String)>,
+    n: Option<String>,
+}
+
+impl Media {
+    fn parse(f: &Value) -> Option<Self> {
+        let (url, signature) = if let Some(url) = f["url"].as_str() {
+            (Url::parse(url).ok()?, None)
+        } else {
+            let encoded = f["signatureCipher"].as_str().or_else(|| f["cipher"].as_str())?;
+            let mut fields: std::collections::HashMap<_, _> = form_urlencoded::parse(encoded.as_bytes()).into_owned().collect();
+            let key = fields.remove("sp").unwrap_or_else(|| "signature".into());
+            (Url::parse(fields.get("url")?).ok()?, Some((key, fields.remove("s").filter(|s| !s.is_empty())?)))
+        };
+        if url.scheme() != "https" || !url.host_str()?.ends_with(".googlevideo.com") {
+            return None;
+        }
+        let n = url.query_pairs().find(|(k, _)| k == "n").map(|(_, v)| v.into_owned());
+        Some(Self { url, signature, n })
+    }
+
+    fn needs_script(&self) -> bool {
+        self.signature.is_some() || self.n.is_some()
+    }
+
+    fn transform(&mut self, script: &Script) -> bool {
+        let s = self.signature.as_ref().map_or("", |(_, s)| s);
+        let n = self.n.as_deref().unwrap_or("");
+        let Some((sig, token)) = script.apply(s, n) else {
+            return false;
+        };
+        if let (Some(_), Some(query)) = (&self.n, self.url.query()) {
+            // Keep the original encoding of all other signed parameters.
+            let field = form_urlencoded::Serializer::new(String::new()).append_pair("n", &token).finish();
+            let updated = query.split('&').map(|part| if part.starts_with("n=") { field.as_str() } else { part }).collect::<Vec<_>>().join("&");
+            self.url.set_query(Some(&updated));
+        }
+        if let Some((key, _)) = &self.signature {
+            self.url.query_pairs_mut().append_pair(key, &sig);
+        }
+        true
+    }
+}

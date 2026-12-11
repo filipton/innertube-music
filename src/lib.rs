@@ -1,7 +1,6 @@
-//! YouTube Music over InnerTube, without JavaScript: search, browse and the home feed through the
-//! WEB_REMIX client (music.youtube.com), streams through the visionOS client, whose URLs need no
-//! signature, n-transform or PO token. Optionally signed in with a browser session's cookies ([`auth`])
-//! for the account's own feed, library and likes.
+//! YouTube Music over InnerTube. Search, browse and the home feed use music.youtube.com.
+//! [`InnerTube::player`] plays through visionOS without JavaScript. The optional `premium`
+//! feature adds a separate signed-in player. See [`auth`] for browser sign-in.
 //!
 //! The crate does no I/O of its own. It builds each [`Request`] and parses each [`Response`]; the
 //! caller sends them with any HTTP client by implementing [`Http`], on any async runtime (or none, with a
@@ -15,6 +14,10 @@ pub mod link;
 pub mod live;
 mod parse;
 mod player;
+#[cfg(feature = "premium")]
+mod premium;
+#[cfg(feature = "premium")]
+pub use premium::Premium;
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -106,8 +109,7 @@ struct Client {
     user_agent: Option<&'static str>,
     /// More `context.client` fields.
     device: &'static [(&'static str, &'static str)],
-    /// Sent signed in when there is an account; the stream client never is (a web session's cookies on
-    /// another client are what YouTube flags).
+    /// Only browser clients receive a signed-in session.
     signs_in: bool,
     /// Signed in, served as the channel chosen ([`InnerTube::set_channel`]).
     as_channel: bool,
@@ -473,6 +475,12 @@ fn edits(a: &[char], b: &[char]) -> usize {
 struct Account {
     cookies: Cookies,
     changed: bool,
+    #[cfg(feature = "premium")]
+    plans: Arc<premium::Plans>,
+}
+
+fn channel_list_request() -> Value {
+    json!({ "requestType": "ACCOUNTS_LIST_REQUEST_TYPE_CHANNEL_SWITCHER", "callCircumstance": "SWITCHING_USERS_FULL" })
 }
 
 /// How a rotation went.
@@ -564,6 +572,8 @@ pub struct Suggestions {
 #[derive(Default)]
 pub struct InnerTube {
     lookups: Mutex<ArtistLookups>,
+    #[cfg(feature = "premium")]
+    plays: Mutex<premium::PendingPlays>,
     visitor: Mutex<Visitor>,
     account: Mutex<Option<Account>>,
     /// The page id of the channel served as; None for the account's own.
@@ -582,6 +592,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl InnerTube {
+    fn clear_session_caches(&self) {
+        lock(&self.lookups).clear();
+        #[cfg(feature = "premium")]
+        lock(&self.plays).clear();
+    }
+
     fn visitor(&self) -> Option<String> {
         lock(&self.visitor).id.clone()
     }
@@ -590,7 +606,7 @@ impl InnerTube {
     /// request on: the same visitor is served the same feeds.
     pub fn set_visitor(&self, id: Option<String>) {
         *lock(&self.visitor) = Visitor { id, new: false };
-        lock(&self.lookups).clear();
+        self.clear_session_caches();
     }
 
     /// The visitor id YouTube gave since the last take, to be kept for the next session's
@@ -603,14 +619,19 @@ impl InnerTube {
     /// Signs in with a session's `cookies` (see [`auth`]); None signs out. Nothing is asked: a later
     /// call finds out whether YouTube takes them.
     pub fn set_cookies(&self, cookies: Option<Cookies>) {
-        *lock(&self.account) = cookies.map(|cookies| Account { cookies, changed: false });
-        lock(&self.lookups).clear();
+        *lock(&self.account) = cookies.map(|cookies| Account {
+            cookies,
+            changed: false,
+            #[cfg(feature = "premium")]
+            plans: Arc::default(),
+        });
+        self.clear_session_caches();
     }
 
     /// Serves the session as the account's channel with `page_id` ([`Channel::page_id`]); None for its own.
     pub fn set_channel(&self, page_id: Option<String>) {
         *lock(&self.channel) = page_id;
-        lock(&self.lookups).clear();
+        self.clear_session_caches();
     }
 
     /// The session's cookies as they are now; None when signed out.
@@ -708,11 +729,17 @@ impl InnerTube {
 
     /// The Google account's channels, its own and the others it manages, whichever is served now.
     pub async fn channels<H: Http + Sync>(&self, http: &H) -> Result<Vec<Channel>, H::Error> {
-        if self.cookies().is_none() {
+        if lock(&self.account).is_none() {
             return Err(Error::SignedOut);
         }
-        let fields = json!({ "requestType": "ACCOUNTS_LIST_REQUEST_TYPE_CHANNEL_SWITCHER", "callCircumstance": "SWITCHING_USERS_FULL" });
-        Ok(parse::channels(&self.call(&WEB, http, "account/accounts_list", fields).await?))
+        #[cfg(feature = "premium")]
+        let plans = self.plans();
+        let answer = self.call(&WEB, http, "account/accounts_list", channel_list_request()).await?;
+        #[cfg(feature = "premium")]
+        if let Some(plans) = plans {
+            plans.update(&answer);
+        }
+        Ok(parse::channels(&answer))
     }
 
     /// The signed-in account's name, as YouTube shows it; [`Error::SignedOut`] when the cookies are no
@@ -1344,7 +1371,7 @@ impl InnerTube {
     }
 
     /// Playlist `id` (`VL...`) as its page's header shows it, its song count among them: one request,
-    /// for the header only ([`HEADER_FIELDS`]: a few kilobytes where the page is a megabyte), else, not
+    /// for the header only (`HEADER_FIELDS`: a few kilobytes where the page is a megabyte), else, not
     /// found in it, for the whole page.
     pub async fn playlist_header<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Playlist, H::Error> {
         let masked = Client { fields: Some(HEADER_FIELDS), ..WEB_REMIX };
@@ -1463,7 +1490,7 @@ impl InnerTube {
 
     /// The playlists in the account's library ("Liked music" among them), then those youtube.com's
     /// library adds: playlists saved there from other channels, which YouTube Music's leaves out
-    /// ([`parse::youtube_library_playlists`]). Asked side by side; youtube.com's unanswered, YouTube
+    /// (`parse::youtube_library_playlists`). Asked side by side; youtube.com's unanswered, YouTube
     /// Music's alone.
     pub async fn library_playlists<H: Http + Sync>(&self, http: &H) -> Result<Vec<Playlist>, H::Error> {
         if self.cookies().is_none() {
@@ -1580,16 +1607,25 @@ impl InnerTube {
         Ok(())
     }
 
+    async fn playback_address<H: Http + Sync>(&self, http: &H, video: &str) -> Result<String, H::Error> {
+        #[cfg(feature = "premium")]
+        if let Some(address) = lock(&self.plays).take(video) {
+            return Ok(address);
+        }
+        let fields = reply!("playbackTracking(videostatsPlaybackUrl(baseUrl))");
+        let answer = self.masked(WEB_REMIX, http, "player", json!({ "videoId": video }), fields).await?;
+        player::playback_address(&answer).map(str::to_owned)
+            .ok_or_else(|| Error::Parse("no playback tracking in the player answer".into()))
+    }
+
     /// Adds `video` to the account's history, as YouTube Music's own player does when a song plays: the
     /// web player's answer names its playback-stats address, which is asked with the account's cookies.
     /// Signed in only.
     pub async fn report_play<H: Http + Sync>(&self, http: &H, video: &str) -> Result<(), H::Error> {
-        if self.cookies().is_none() {
+        if lock(&self.account).is_none() {
             return Err(Error::SignedOut);
         }
-        let answer = self.call(&WEB_REMIX, http, "player", json!({ "videoId": video })).await?;
-        let base = answer.pointer("/playbackTracking/videostatsPlaybackUrl/baseUrl").and_then(Value::as_str)
-            .ok_or_else(|| Error::Parse("no playback tracking in the player answer".into()))?;
+        let base = self.playback_address(http, video).await?;
         let joiner = if base.contains('?') { '&' } else { '?' };
         let url = format!("{base}{joiner}ver=2&c=WEB_REMIX&cpn={}", playback_nonce());
         // The call may have rotated the session: the cookies as they are now.
@@ -1604,7 +1640,7 @@ impl InnerTube {
     }
 
     /// The stream to play `video` from: the first visionOS build YouTube still serves, and its best
-    /// audio ([`pick`]). Each build is asked for [`PLAYER_FIELDS`] only, then, refused, for its whole
+    /// audio ([`pick`]). Each build is asked for `PLAYER_FIELDS` only, then, refused, for its whole
     /// answer: a field YouTube no longer knows would refuse the masked request like a retired build.
     /// Refused for want of a visitor id, it is asked once more with the one the refusal gave. Never
     /// signed in.
@@ -1717,7 +1753,7 @@ pub(crate) mod tests {
 
     const SESSION: &str = "SAPISID=sapi; __Secure-3PAPISID=sapi3; __Secure-1PSIDTS=ts1; SID=sid";
 
-    fn signed_in() -> InnerTube {
+    pub(crate) fn signed_in() -> InnerTube {
         let yt = InnerTube::default();
         yt.set_cookies(Some(Cookies::parse(SESSION)));
         yt
