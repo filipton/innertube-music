@@ -667,6 +667,16 @@ pub(crate) fn channel_videos(v: &Value, artist: &Artist) -> Vec<Song> {
     songs
 }
 
+/// The videos of a further page of [`all_videos`]' grid, by `artist` where they name no one.
+pub(crate) fn channel_videos_more(v: &Value, artist: &Artist) -> Vec<Song> {
+    let mut songs: Vec<Song> = library_more(v).into_iter().filter_map(|i| match i {
+        Item::Song(s) => Some(s),
+        _ => None,
+    }).collect();
+    by(artist, &mut songs);
+    songs
+}
+
 /// The `browse` request bodies listing all of an artist's releases where its page (`v`) shows the first
 /// of them: the More of its albums' and its singles' shelves (`MPAD...`).
 pub(crate) fn all_releases(v: &Value) -> Vec<Value> {
@@ -841,6 +851,55 @@ pub(crate) fn library_next(v: &Value) -> Option<String> {
         }
     }
     find(v).map(str::to_string)
+}
+
+/// The videos tab of a youtube.com channel in the order its "Oldest" chip sorts it: the token of that
+/// order's first page.
+pub(crate) fn oldest_videos(v: &Value) -> Option<String> {
+    fn chip(v: &Value) -> Option<&Value> {
+        match v {
+            Value::Object(o) => match o.get("chipViewModel") {
+                Some(c) if c.get("text").and_then(Value::as_str) == Some("Oldest") => Some(c),
+                _ => o.values().find_map(chip),
+            },
+            Value::Array(a) => a.iter().find_map(chip),
+            _ => None,
+        }
+    }
+    str_at(chip(v)?, "/tapCommand/innertubeCommand/continuationCommand/token").map(str::to_string)
+}
+
+/// A page of a youtube.com channel's videos (an answer to [`oldest_videos`]' token or to a further
+/// one's), by `artist`, and the token of the next page; None at its end.
+pub(crate) fn youtube_channel_videos(v: &Value, artist: &Artist) -> (Vec<Song>, Option<String>) {
+    let actions = v.get("onResponseReceivedActions").and_then(Value::as_array).into_iter().flatten();
+    let items = actions.filter_map(|a| a.pointer("/reloadContinuationItemsCommand/continuationItems").or_else(|| a.pointer("/appendContinuationItemsAction/continuationItems")));
+    let (mut songs, mut next) = (Vec::new(), None);
+    for item in items.filter_map(Value::as_array).flatten() {
+        if let Some(t) = str_at(item, "/continuationItemRenderer/continuationEndpoint/continuationCommand/token") {
+            next = Some(t.to_string());
+        }
+        let Some(l) = item.pointer("/richItemRenderer/content/lockupViewModel") else { continue };
+        if str_at(l, "/contentType") != Some("LOCKUP_CONTENT_TYPE_VIDEO") {
+            continue;
+        }
+        let (Some(id), Some(title)) = (str_at(l, "/contentId"), str_at(l, "/metadata/lockupMetadataViewModel/title/content")) else { continue };
+        let image = l.pointer("/contentImage/thumbnailViewModel");
+        // "8:17" on the still; a live stream's badge says "LIVE".
+        let badge = image.and_then(|i| i.get("overlays")).and_then(Value::as_array).into_iter().flatten()
+            .flat_map(|o| o.pointer("/thumbnailBottomOverlayViewModel/badges").and_then(Value::as_array).into_iter().flatten())
+            .find_map(|b| str_at(b, "/thumbnailBadgeViewModel/text"));
+        songs.push(Song {
+            video_id: id.to_string(),
+            title: title.to_string(),
+            duration: badge.and_then(seconds).unwrap_or(0),
+            thumbnail: image.and_then(|i| i.pointer("/image/sources")).and_then(|s| thumbnail(&serde_json::json!({ "thumbnails": s }))),
+            video: true,
+            ..Default::default()
+        });
+    }
+    by(artist, &mut songs);
+    (songs, next)
 }
 
 /// The playlists youtube.com's own library lists (its first page, or a further one), but those YouTube

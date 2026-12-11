@@ -110,6 +110,9 @@ struct Client {
 const WEB_REMIX: Client = Client { name: "WEB_REMIX", version: "1.20260707.12.00", number: "67", host: "music.youtube.com", user_agent: None, device: &[], signs_in: true, as_channel: true, fields: None };
 
 /// youtube.com's web client: only its channel switcher lists the account's channels, all of them.
+/// The `params` of a youtube.com channel's videos tab.
+const VIDEOS_TAB: &str = "EgZ2aWRlb3PyBgQKAjoA";
+
 const WEB: Client = Client { name: "WEB", version: "2.20260707.01.00", number: "1", host: "www.youtube.com", user_agent: None, device: &[], signs_in: true, as_channel: false, fields: None };
 
 /// A playlist's id as its changes name it: its browse id without the `VL`.
@@ -126,6 +129,12 @@ pub const PLAYLIST_PAGES: usize = 50;
 
 /// The most pages a library list (playlists, albums, artists, songs) is read to, each a request.
 pub const LIBRARY_PAGES: usize = 40;
+
+/// The most pages of a channel's videos asked for, from YouTube Music and from youtube.com each.
+pub const CHANNEL_PAGES: usize = 20;
+
+/// The most videos YouTube Music lists of a channel; youtube.com lists the older ones.
+const MUSIC_CHANNEL_VIDEOS: usize = 180;
 
 /// The browser a signed-in session's requests say they come from.
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
@@ -570,7 +579,8 @@ impl InnerTube {
     /// Artist `id` (`UC...`): all its albums and singles (its shelves' More, asked side by side;
     /// unanswered, the first ten its page shows), top songs with their lengths (asked beside them),
     /// similar artists, description. A channel without top songs (a profile's) lists all its videos
-    /// instead, asked for beside them too, then their lengths; unanswered, the first few its page shows.
+    /// instead, asked for beside them too, then their lengths: YouTube Music's newest, then youtube.com's
+    /// older ones; unanswered, the first few its page shows.
     pub async fn artist<H: Http + Sync>(&self, http: &H, id: &str) -> Result<ArtistPage, H::Error> {
         let v = self.browse(http, id).await?;
         let mut page = parse::artist(&v, id);
@@ -600,7 +610,18 @@ impl InnerTube {
             page.albums = releases;
         }
         if let Some(all) = all {
-            let videos = parse::channel_videos(&all, &page.artist);
+            let mut videos = parse::channel_videos(&all, &page.artist);
+            let mut next = parse::library_next(&all);
+            for _ in 1..CHANNEL_PAGES {
+                let Some(token) = next.take() else { break };
+                let Ok(more) = self.call(&WEB_REMIX, http, "browse", json!({ "continuation": token })).await else { break };
+                videos.extend(parse::channel_videos_more(&more, &page.artist));
+                next = parse::library_next(&more);
+            }
+            if videos.len() >= MUSIC_CHANNEL_VIDEOS {
+                let older = self.older_videos(http, id, &page.artist, &videos).await;
+                videos.extend(older);
+            }
             if !videos.is_empty() {
                 page.top_songs = videos;
             }
@@ -609,6 +630,30 @@ impl InnerTube {
             self.fill_lengths(http, &mut page.top_songs).await;
         }
         Ok(page)
+    }
+
+    /// The videos of channel `id` older than `listed` (newest first, as YouTube Music lists them): its
+    /// youtube.com videos tab oldest first, a page at a time ([`CHANNEL_PAGES`] at most), until a page
+    /// reaches one of `listed`; newest first. Empty when youtube.com does not answer.
+    async fn older_videos<H: Http + Sync>(&self, http: &H, id: &str, artist: &Artist, listed: &[Song]) -> Vec<Song> {
+        let Ok(tab) = self.call(&WEB, http, "browse", json!({ "browseId": id, "params": VIDEOS_TAB })).await else { return Vec::new() };
+        let mut next = parse::oldest_videos(&tab);
+        let mut older = Vec::new();
+        for _ in 0..CHANNEL_PAGES {
+            let Some(token) = next.take() else { break };
+            let Ok(page) = self.call(&WEB, http, "browse", json!({ "continuation": token })).await else { break };
+            let (videos, after) = parse::youtube_channel_videos(&page, artist);
+            let count = videos.len();
+            let new: Vec<Song> = videos.into_iter().take_while(|v| !listed.iter().any(|l| l.video_id == v.video_id)).collect();
+            let reached = new.len() < count;
+            older.extend(new);
+            if reached {
+                break;
+            }
+            next = after;
+        }
+        older.reverse();
+        older
     }
 
     /// Playlist `id` (`VL...`) as its page's header shows it, its song count among them: one request,
@@ -1219,6 +1264,61 @@ pub(crate) mod tests {
         let fake = Fake::answering(&[(200, &fixture("artist")), (200, "{}"), (200, &fixture("queue"))]);
         ready(InnerTube::default().artist(&fake, "UCRr1xG_2WIDs18a6cIiCxeA")).unwrap();
         assert!(fake.asked().iter().all(|r| body(r)["browseId"].as_str().is_none_or(|id| id.starts_with("MPAD") || id == "UCRr1xG_2WIDs18a6cIiCxeA")), "no videos asked");
+    }
+
+    /// A channel's videos YouTube Music answers a page at a time are read to their end.
+    #[test]
+    fn a_channel_reads_its_videos_past_their_first_page() {
+        let mut grid: Value = serde_json::from_str(&fixture("artist_channel_videos")).unwrap();
+        let g = grid.pointer_mut("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/gridRenderer").unwrap();
+        let cards = g["items"].take();
+        g["items"] = json!([]);
+        g["continuations"] = json!([{ "nextContinuationData": { "continuation": "T1" } }]);
+        let more = json!({ "continuationContents": { "gridContinuation": { "items": cards } } });
+        let fake = Fake::answering(&[(200, &fixture("artist_channel")), (200, &grid.to_string()), (200, &more.to_string()), (200, &fixture("queue"))]);
+        let page = ready(InnerTube::default().artist(&fake, "UCRv7T0DoP6Ndf469wcGiQNg")).unwrap();
+        assert_eq!(page.top_songs.len(), 4);
+        assert!(page.top_songs.iter().all(|s| !s.artist.is_empty()), "by the channel");
+        assert_eq!(body(&fake.asked()[2])["continuation"], "T1");
+    }
+
+    /// A channel YouTube Music lists only its newest videos of gets the older ones from its youtube.com
+    /// videos tab, oldest first a page at a time until one it listed, after them and each once.
+    #[test]
+    fn a_long_channel_gets_its_older_videos_from_youtube() {
+        let mut grid: Value = serde_json::from_str(&fixture("artist_channel_videos")).unwrap();
+        let items = grid.pointer_mut("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/gridRenderer/items").unwrap();
+        let card = items[0].clone();
+        *items = json!((0..MUSIC_CHANNEL_VIDEOS).map(|i| {
+            let mut c = card.clone();
+            c["musicTwoRowItemRenderer"]["navigationEndpoint"]["watchEndpoint"]["videoId"] = json!(format!("new{i}"));
+            c
+        }).collect::<Vec<_>>());
+        let lockup = |id: &str| json!({ "richItemRenderer": { "content": { "lockupViewModel": {
+            "contentId": id, "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": { "lockupMetadataViewModel": { "title": { "content": format!("Cover {id}") } } },
+            "contentImage": { "thumbnailViewModel": { "overlays": [{ "thumbnailBottomOverlayViewModel": { "badges": [{ "thumbnailBadgeViewModel": { "text": "8:17" } }] } }] } },
+        } } } });
+        let more = |token: &str| json!({ "continuationItemRenderer": { "continuationEndpoint": { "continuationCommand": { "token": token } } } });
+        let tab = json!({ "header": { "chipViewModel": { "text": "Oldest", "tapCommand": { "innertubeCommand": { "continuationCommand": { "token": "OLDEST" } } } } } });
+        let first = json!({ "onResponseReceivedActions": [{ "reloadContinuationItemsCommand": { "continuationItems": [lockup("old0"), lockup("old1"), more("SECOND")] } }] });
+        let second = json!({ "onResponseReceivedActions": [{ "appendContinuationItemsAction": { "continuationItems": [lockup("old2"), lockup("new179"), lockup("new178"), more("THIRD")] } }] });
+        let answers = [fixture("artist_channel"), grid.to_string(), tab.to_string(), first.to_string(), second.to_string(), fixture("queue")];
+        let fake = Fake::answering(&answers.iter().map(|a| (200, a.as_str())).collect::<Vec<_>>());
+        let page = ready(InnerTube::default().artist(&fake, "UCRv7T0DoP6Ndf469wcGiQNg")).unwrap();
+        let ids: Vec<&str> = page.top_songs.iter().map(|s| s.video_id.as_str()).collect();
+        assert_eq!(ids.len(), MUSIC_CHANNEL_VIDEOS + 3);
+        assert_eq!((ids[0], ids[MUSIC_CHANNEL_VIDEOS - 1]), ("new0", "new179"));
+        assert_eq!(&ids[MUSIC_CHANNEL_VIDEOS..], ["old2", "old1", "old0"], "newest first, after YouTube Music's");
+        let old = &page.top_songs[MUSIC_CHANNEL_VIDEOS];
+        assert_eq!((old.title.as_str(), old.duration, old.video, old.artist.is_empty()), ("Cover old2", 497, true, false));
+        let asked = fake.asked();
+        assert!(asked[2].url.contains("www.youtube.com"), "{}", asked[2].url);
+        assert_eq!((body(&asked[2])["browseId"].as_str(), body(&asked[2])["params"].as_str()), (Some("UCRv7T0DoP6Ndf469wcGiQNg"), Some(VIDEOS_TAB)));
+        let tokens: Vec<Value> = asked[3..5].iter().map(|r| body(r)["continuation"].clone()).collect();
+        assert_eq!(tokens, [json!("OLDEST"), json!("SECOND")]);
+        assert_eq!(asked.len(), 6, "no page past the one reaching a listed video");
+        assert!(asked[5].url.contains("music/get_queue"), "{}", asked[5].url);
     }
 
     /// An artist's page shows the first of its albums and singles; their shelves' More lists them all,
