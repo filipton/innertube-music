@@ -770,6 +770,51 @@ pub(crate) fn feed(v: &Value) -> (Vec<Shelf>, Option<String>) {
 
 /// A library page (`browse` of `FEmusic_liked_playlists`, `FEmusic_liked_albums`, ...): the cards of its
 /// grid, or the items of its list.
+/// A library list's further page (a `browse` continuation): a grid's cards or a shelf's rows, in
+/// either shape YouTube answers one in.
+pub(crate) fn library_more(v: &Value) -> Vec<Item> {
+    let cards_and_rows = |list: &Value| -> Vec<Item> {
+        list.as_array().into_iter().flatten().filter_map(|c| match (c.get("musicTwoRowItemRenderer"), c.get("musicResponsiveListItemRenderer")) {
+            (Some(card_item), _) => card(card_item),
+            (None, Some(row)) => list_item(row, false),
+            _ => None,
+        }).collect()
+    };
+    let mut items = Vec::new();
+    for pointer in ["/continuationContents/gridContinuation/items", "/continuationContents/musicShelfContinuation/contents"] {
+        if let Some(list) = v.pointer(pointer) {
+            items.extend(cards_and_rows(list));
+        }
+    }
+    for action in v.get("onResponseReceivedActions").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(list) = action.pointer("/appendContinuationItemsAction/continuationItems") {
+            items.extend(cards_and_rows(list));
+        }
+    }
+    items
+}
+
+/// The token of a library list's next page, in a first page or a further one: a grid's or shelf's
+/// `nextContinuationData`, or a list's closing `continuationItemRenderer`. None at its end.
+pub(crate) fn library_next(v: &Value) -> Option<String> {
+    fn find(v: &Value) -> Option<&str> {
+        match v {
+            Value::Object(o) => {
+                if let Some(t) = o.get("nextContinuationData").and_then(|d| d.get("continuation")).and_then(Value::as_str) {
+                    return Some(t);
+                }
+                if let Some(t) = o.get("continuationItemRenderer").and_then(|c| c.pointer("/continuationEndpoint/continuationCommand/token")).and_then(Value::as_str) {
+                    return Some(t);
+                }
+                o.values().find_map(find)
+            }
+            Value::Array(a) => a.iter().find_map(find),
+            _ => None,
+        }
+    }
+    find(v).map(str::to_string)
+}
+
 pub(crate) fn library(v: &Value) -> Vec<Item> {
     let mut items = Vec::new();
     for s in sections(v, "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents") {

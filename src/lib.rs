@@ -124,6 +124,9 @@ pub const HOME_PAGES: usize = 10;
 /// 5000.
 pub const PLAYLIST_PAGES: usize = 50;
 
+/// The most pages a library list (playlists, albums, artists, songs) is read to, each a request.
+pub const LIBRARY_PAGES: usize = 40;
+
 /// The browser a signed-in session's requests say they come from.
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
 
@@ -680,7 +683,15 @@ impl InnerTube {
         if self.cookies().is_none() {
             return Err(Error::SignedOut);
         }
-        Ok(parse::library(&self.browse(http, id).await?))
+        let first = self.browse(http, id).await?;
+        let (mut items, mut next) = (parse::library(&first), parse::library_next(&first));
+        for _ in 1..LIBRARY_PAGES {
+            let Some(token) = next.take() else { break };
+            let more = self.call(&WEB_REMIX, http, "browse", json!({ "continuation": token })).await?;
+            items.extend(parse::library_more(&more));
+            next = parse::library_next(&more);
+        }
+        Ok(items)
     }
 
     /// The playlists in the account's library ("Liked music" among them).
@@ -695,13 +706,13 @@ impl InnerTube {
         Ok(items.into_iter().filter_map(|i| if let Item::Album(a) = i { Some(a) } else { None }).collect())
     }
 
-    /// The artists the account subscribes to (the library's first page of them).
+    /// The artists the account subscribes to.
     pub async fn library_artists<H: Http + Sync>(&self, http: &H) -> Result<Vec<Artist>, H::Error> {
         let items = self.library(http, "FEmusic_library_corpus_artists").await?;
         Ok(items.into_iter().filter_map(|i| if let Item::Artist(a) = i { Some(a) } else { None }).collect())
     }
 
-    /// The songs in the account's library (its first page of them), without the list's "Shuffle all".
+    /// The songs in the account's library, without the list's "Shuffle all".
     pub async fn library_songs<H: Http + Sync>(&self, http: &H) -> Result<Vec<Song>, H::Error> {
         let items = self.library(http, "FEmusic_liked_videos").await?;
         Ok(items.into_iter().filter_map(|i| if let Item::Song(s) = i { Some(s) } else { None }).collect())
@@ -1391,6 +1402,35 @@ pub(crate) mod tests {
         let fake = Fake::with(vec![ok("library_playlists")]);
         ready(yt.library_playlists(&fake)).unwrap();
         assert!(body(&fake.asked()[0])["context"].get("user").is_none());
+    }
+
+    /// A library list longer than a page is read to its end, a continuation at a time, in both shapes
+    /// YouTube answers one in.
+    #[test]
+    fn a_long_library_is_read_page_after_page() {
+        fn grid(v: &mut Value) -> Option<&mut Value> {
+            if v.get("gridRenderer").is_some() {
+                return v.get_mut("gridRenderer");
+            }
+            match v {
+                Value::Object(o) => o.values_mut().find_map(grid),
+                Value::Array(a) => a.iter_mut().find_map(grid),
+                _ => None,
+            }
+        }
+        let mut first: Value = serde_json::from_str(&fixture("library_playlists")).unwrap();
+        let g = grid(&mut first).unwrap();
+        let card = g["items"].as_array().unwrap().last().unwrap().clone();
+        g["continuations"] = json!([{ "nextContinuationData": { "continuation": "T1" } }]);
+        let second = json!({ "continuationContents": { "gridContinuation": { "items": [card.clone()], "continuations": [{ "nextContinuationData": { "continuation": "T2" } }] } } });
+        let third = json!({ "onResponseReceivedActions": [{ "appendContinuationItemsAction": { "continuationItems": [card] } }] });
+
+        let on_first = ready(signed_in().library_playlists(&Fake::with(vec![ok("library_playlists")]))).unwrap().len();
+        let fake = Fake::answering(&[(200, &first.to_string()), (200, &second.to_string()), (200, &third.to_string())]);
+        let all = ready(signed_in().library_playlists(&fake)).unwrap();
+        assert_eq!(all.len(), on_first + 2);
+        let tokens: Vec<Value> = fake.asked().iter().map(|r| body(r)["continuation"].clone()).collect();
+        assert_eq!(tokens, [Value::Null, json!("T1"), json!("T2")]);
     }
 
     /// The library, likes and the account's name need an account: nothing is asked without one.
