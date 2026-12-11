@@ -135,6 +135,10 @@ const VISIONOS_DEVICE: &[(&str, &str)] = &[("deviceMake", "Apple"), ("deviceMode
 
 /// The fields of a player answer [`player::stream`] reads, and the visitor id: about a third of the
 /// answer (26 of 61 KB on 2026-11-24). YouTube refuses an unknown field with 400.
+/// The fields of a browse answer that hold an album's or a playlist's header (and whether the answer
+/// was given signed in).
+const HEADER_FIELDS: &str = "responseContext(visitorData,serviceTrackingParams),contents(twoColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(musicResponsiveHeaderRenderer,musicEditablePlaylistDetailHeaderRenderer)))))))";
+
 const PLAYER_FIELDS: &str = "responseContext(visitorData),playabilityStatus(status,reason),streamingData(adaptiveFormats(itag,url,mimeType,bitrate,contentLength),expiresInSeconds)";
 
 /// The visionOS builds asked for streams, in order (yt-dlp `visionos` is 1.02; 1.03 and 1.01 are its
@@ -607,8 +611,17 @@ impl InnerTube {
         Ok(page)
     }
 
-    /// Playlist `id` (`VL...`) as its page's header shows it, its song count among them: one request.
+    /// Playlist `id` (`VL...`) as its page's header shows it, its song count among them: one request,
+    /// for the header only ([`HEADER_FIELDS`]: a few kilobytes where the page is a megabyte), else, not
+    /// found in it, for the whole page.
     pub async fn playlist_header<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Playlist, H::Error> {
+        let masked = Client { fields: Some(HEADER_FIELDS), ..WEB_REMIX };
+        if let Ok(v) = self.call(&masked, http, "browse", json!({ "browseId": id })).await {
+            let header = parse::playlist(&v, id).0.playlist;
+            if !header.title.is_empty() {
+                return Ok(header);
+            }
+        }
         Ok(parse::playlist(&self.browse(http, id).await?, id).0.playlist)
     }
 
