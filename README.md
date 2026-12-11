@@ -15,6 +15,12 @@ requests together, not as long as the slowest.
 An album whose page lists some tracks as their music videos asks one more request, its own playlist,
 whose songs replace those videos.
 
+YouTube Music can keep one person on two pages: an artist's, with the releases, and a channel of the
+same name, with the videos. A channel counts as the artist's own only when one of its videos is titled
+with one of the artist's releases (`link`). A search lists the artist alone; `channel_of` gives an
+artist's own channel with its videos credited to the artist, and `artist_of` goes the other way. A
+channel's page lists all its videos: YouTube Music's newest 180, then youtube.com's older ones.
+
 A playlist comes a hundred songs per request, one page after another. `playlist_in_parts` hands over the
 playlist as far as it came before each next page is asked, so a long playlist can be shown at once and
 grow as its pages come.
