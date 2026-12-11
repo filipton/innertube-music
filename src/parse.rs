@@ -480,6 +480,13 @@ fn sections<'a>(v: &'a Value, pointer: &str) -> impl Iterator<Item = &'a Value> 
 
 /// A search answer's songs, albums, artists and playlists, in YouTube's order: a filtered search's
 /// shelf, or an unfiltered one's top result and the items after it, one per section.
+/// The searches YouTube Music suggests for what was typed, best first.
+pub(crate) fn suggestions(v: &Value) -> Vec<String> {
+    let sections = v["contents"].as_array().into_iter().flatten();
+    let rows = sections.flat_map(|s| s["searchSuggestionsSectionRenderer"]["contents"].as_array().into_iter().flatten());
+    rows.filter_map(|r| r["searchSuggestionRenderer"]["navigationEndpoint"]["searchEndpoint"]["query"].as_str()).map(String::from).collect()
+}
+
 pub(crate) fn search(v: &Value) -> SearchResults {
     let mut found = SearchResults::default();
     for s in sections(v, "/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents") {

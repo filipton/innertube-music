@@ -663,6 +663,12 @@ impl InnerTube {
         }
     }
 
+    /// The searches YouTube Music suggests for `typed`, best first: one quick request.
+    pub async fn suggestions<H: Http + Sync>(&self, http: &H, typed: &str) -> Result<Vec<String>, H::Error> {
+        let answer = self.call(&WEB_REMIX, http, "music/get_search_suggestions", json!({ "input": typed })).await?;
+        Ok(parse::suggestions(&answer))
+    }
+
     /// A song's radio queue, without resolving or fetching any audio.
     pub async fn radio<H: Http + Sync>(&self, http: &H, video: &str) -> Result<Vec<Song>, H::Error> {
         let answer = self.call(&WEB_REMIX, http, "next", json!({
@@ -1108,6 +1114,15 @@ pub(crate) mod tests {
         let page = ready(InnerTube::default().album(&Fake::answering(&[(200, &album)]), "MPREb_K8qWMWVqXGi")).unwrap();
         assert!(page.songs[0].liked);
         assert!(page.songs[1..].iter().all(|s| !s.liked), "the others not");
+    }
+
+    #[test]
+    fn suggestions_are_the_searches_youtube_offers() {
+        let fake = Fake::answering(&[(200, &fixture("suggestions"))]);
+        let found = ready(InnerTube::default().suggestions(&fake, "pink flo")).unwrap();
+        assert_eq!(found[..2], ["pink floyd", "pink floyd time"]);
+        assert_eq!(body(&fake.asked()[0])["input"], "pink flo");
+        assert!(fake.asked()[0].url.contains("/music/get_search_suggestions"));
     }
 
     #[test]
