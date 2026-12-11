@@ -42,6 +42,8 @@ pub struct Song {
     pub video: bool,
     /// The account liked it: a signed-in answer's like button on the song says so.
     pub liked: bool,
+    /// Marked explicit (YouTube Music's "E" badge).
+    pub explicit: bool,
     /// Its place in the playlist it was read from, which removing it from there names; None outside a
     /// playlist.
     pub set_video_id: Option<String>,
@@ -223,6 +225,12 @@ fn live(item: &Value) -> bool {
     ["badges", "subtitleBadges"].iter().filter_map(|k| item.get(k)?.as_array()).flatten().any(|b| b.get("liveBadgeRenderer").or_else(|| b.get("liveBadge")).is_some())
 }
 
+/// Whether `item` wears YouTube Music's explicit badge.
+fn explicit(item: &Value) -> bool {
+    ["badges", "subtitleBadges"].iter().filter_map(|k| item.get(k)?.as_array()).flatten()
+        .any(|b| str_at(b, "/musicInlineBadgeRenderer/icon/iconType") == Some("MUSIC_EXPLICIT_BADGE"))
+}
+
 /// The runs of a text object (`{"runs": [...]}`).
 fn runs(text: &Value) -> Vec<Run<'_>> {
     let Some(list) = text.get("runs").and_then(Value::as_array) else { return Vec::new() };
@@ -355,7 +363,7 @@ fn list_item(item: &Value, labelled: bool) -> Option<Item> {
     if let Some(v) = video {
         let lines: Vec<&[Run]> = cols[1..].iter().enumerate().map(|(i, c)| if labelled && i == 0 { after_first(c) } else { c.as_slice() }).collect();
         let set_video_id = str_at(item, "/playlistItemData/playlistSetVideoId").map(str::to_string);
-        return Some(Item::Song(Song { video: plays_video(item), liked: liked(item), set_video_id, ..song_of(v, title, thumb, live(item), &lines) }));
+        return Some(Item::Song(Song { video: plays_video(item), liked: liked(item), explicit: explicit(item), set_video_id, ..song_of(v, title, thumb, live(item), &lines) }));
     }
     let (b, kind) = browse(item)?;
     let subtitle = cols.get(1).map_or(&[][..], Vec::as_slice);
@@ -369,7 +377,7 @@ fn card(item: &Value) -> Option<Item> {
     let subtitle = item.get("subtitle").map(runs).unwrap_or_default();
     let thumb = item.get("thumbnailRenderer").and_then(thumbnail);
     if let Some(v) = str_at(item, "/navigationEndpoint/watchEndpoint/videoId") {
-        let mut song = Song { video_id: v.to_string(), title, thumbnail: thumb, live: live(item), liked: liked(item), ..Default::default() };
+        let mut song = Song { video_id: v.to_string(), title, thumbnail: thumb, live: live(item), liked: liked(item), explicit: explicit(item), ..Default::default() };
         if let Some((name, links)) = segments(&subtitle).find_map(artists_of) {
             song.artist = name;
             song.artists = links;
@@ -445,7 +453,7 @@ fn top_result(card: &Value) -> Vec<Item> {
     let subtitle = card.get("subtitle").map(runs).unwrap_or_default();
     let thumb = card.get("thumbnail").and_then(thumbnail);
     let top = title.first().and_then(|first| match (first.video, first.browse) {
-        (Some(v), _) => Some(Item::Song(Song { video: plays_video(card), liked: liked(card), ..song_of(v, joined(&title), thumb, live(card), &[after_first(&subtitle)]) })),
+        (Some(v), _) => Some(Item::Song(Song { video: plays_video(card), liked: liked(card), explicit: explicit(card), ..song_of(v, joined(&title), thumb, live(card), &[after_first(&subtitle)]) })),
         (None, Some((b, kind))) => linked(kind, b, joined(&title), thumb, unlabelled(kind, &subtitle)),
         (None, None) => None,
     });
@@ -733,7 +741,7 @@ fn panel_video(item: &Value) -> Option<Song> {
         Some(AlbumLink { id: id.to_string(), name: joined(seg) })
     });
     let duration = item.get("lengthText").map(runs).and_then(|r| seconds(&joined(&r))).unwrap_or(0);
-    Some(Song { video_id, title, artist, artists, album, duration, thumbnail: item.get("thumbnail").and_then(thumbnail), live: live(item), liked: liked(item), ..Default::default() })
+    Some(Song { video_id, title, artist, artists, album, duration, thumbnail: item.get("thumbnail").and_then(thumbnail), live: live(item), liked: liked(item), explicit: explicit(item), ..Default::default() })
 }
 
 /// A carousel's title and its songs, albums, artists and playlists, in order.
@@ -968,6 +976,14 @@ mod tests {
         assert!(p.similar.iter().all(|a| a.id.starts_with("UC") && a.id != DAFT_PUNK));
         assert!(p.description.as_deref().is_some_and(|b| b.starts_with("Daft Punk were a French electronic music duo")));
         assert!(p.artist.thumbnail.as_deref().is_some_and(|u| u.starts_with("https://lh3.googleusercontent.com/") && sized_host(u)));
+    }
+
+    #[test]
+    fn explicit_songs_wear_the_badge() {
+        let (more, _) = playlist_more(&json("playlist_more"));
+        assert!(more[0].explicit && more[1..].iter().all(|s| !s.explicit));
+        let found = search(&json("search_typo_songs"));
+        assert_eq!(found.songs.iter().filter(|s| s.explicit).count(), 2);
     }
 
     #[test]

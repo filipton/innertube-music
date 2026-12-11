@@ -541,6 +541,7 @@ impl InnerTube {
         for s in page.songs.iter_mut().filter(|s| s.video) {
             if let Some(song) = song_of_video(s, &listed.songs) {
                 (s.video_id, s.video) = (song.video_id.clone(), false);
+                s.explicit |= song.explicit;
                 if song.duration > 0 {
                     s.duration = song.duration;
                 }
