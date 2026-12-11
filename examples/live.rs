@@ -69,11 +69,17 @@ fn main() {
         }
         "artist" => {
             let page = run(yt.artist(&Live, &rest)).expect("artist");
-            println!("{} {:?}", page.artist.name, page.artist.thumbnail.map(|t| innertube_music::thumbnail_url(&t, 800)));
+            println!("{} {:?}", page.artist.name, page.artist.thumbnail.as_deref().map(|t| innertube_music::thumbnail_url(t, 800)));
             for a in &page.albums {
                 println!("  {} ({:?} {})", a.title, a.release_type, a.year);
             }
             println!("{} top songs, {} similar", page.top_songs.len(), page.similar.len());
+            if let Some(channel) = run(yt.channel_of(&Live, &page)).expect("channel") {
+                println!("own channel {} {}: {} videos, the first by {}", channel.artist.name, channel.artist.id, channel.top_songs.len(), channel.top_songs.first().map_or("", |s| s.artist.as_str()));
+            }
+            if let Some(artist) = run(yt.artist_of(&Live, &page)).expect("artist") {
+                println!("the own channel of {} {}", artist.name, artist.id);
+            }
         }
         "album" => {
             let page = run(yt.album(&Live, &rest)).expect("album");
@@ -94,6 +100,6 @@ fn main() {
                 println!("{} [{}]", shelf.title, kinds.collect::<String>());
             }
         }
-        _ => eprintln!("usage: live search <query> | artist <id> | album <id> | home"),
+        _ => eprintln!("usage: live search <query> | artist <id> (and its own channel or artist) | album <id> | home"),
     }
 }
