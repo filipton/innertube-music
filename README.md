@@ -12,6 +12,10 @@ requests side by side (a search asks four, an artist page its shelves of release
 client behind ready futures sends them one after another: a search then takes as long as its four
 requests together, not as long as the slowest.
 
+Use `artist_header` for a name and picture. It takes one request, even for a channel with hundreds of
+videos. Use `artist` for the full page. For songs and playlists, `search_tracks` skips the album
+search and extra picture requests. It keeps the same song order and artist credits as `search`.
+
 An album whose page lists some tracks as their music videos asks one more request, its own playlist,
 whose songs replace those videos.
 
