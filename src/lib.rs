@@ -662,7 +662,8 @@ impl InnerTube {
     /// Gives `songs` whose rows show no length (Home's, a mix's, an unfiltered search's, an artist's) theirs, from one `music/get_queue`. Best
     /// effort: unanswered, they stay unknown. A live stream is marked so.
     async fn fill_lengths<'a, H: Http + Sync>(&self, http: &H, songs: impl IntoIterator<Item = &'a mut Song>) {
-        let mut unknown: Vec<&mut Song> = songs.into_iter().filter(|s| s.duration == 0).collect();
+        // A song (not a video, which has none) whose row names no album is given its album too.
+        let mut unknown: Vec<&mut Song> = songs.into_iter().filter(|s| s.duration == 0 || (!s.video && s.album.is_none())).collect();
         if unknown.is_empty() {
             return;
         }
@@ -670,7 +671,12 @@ impl InnerTube {
         let Ok(answer) = self.call(&WEB_REMIX, http, "music/get_queue", json!({ "videoIds": ids })).await else { return };
         for known in parse::queue(&answer) {
             for s in unknown.iter_mut().filter(|s| s.video_id == known.video_id) {
-                s.duration = known.duration;
+                if s.duration == 0 {
+                    s.duration = known.duration;
+                }
+                if s.album.is_none() {
+                    s.album = known.album.clone();
+                }
                 s.live |= known.live;
             }
         }
@@ -1017,7 +1023,23 @@ pub(crate) mod tests {
             assert!(r.header("Cookie").is_none() && r.header("Authorization").is_none(), "signed out");
         }
         assert!(lengths[0].url.contains("/music/get_queue"));
-        assert_eq!(body(&lengths[0])["videoIds"], serde_json::json!(["PC_X11CGQu4"]), "only the video shows no length");
+        assert_eq!(body(&lengths[0])["videoIds"], serde_json::json!(["3rpQTqpFTF4", "52fNscjkST4", "PC_X11CGQu4"]), "the video showing no length, the songs no album");
+    }
+
+    /// A song whose row shows neither length nor album is given both from the queue; one it shows
+    /// keeps its own, and a video is not asked an album.
+    #[test]
+    fn a_song_is_given_its_length_and_album_from_the_queue() {
+        let fake = Fake::answering(&[(200, &fixture("queue"))]);
+        let mut songs = [
+            Song { video_id: "hHZ4ej144rc".into(), ..Default::default() },
+            Song { video_id: "5F28ye50-Kc".into(), duration: 9, album: Some(AlbumLink { id: "MPREb_own".into(), name: "Own".into() }), ..Default::default() },
+            Song { video_id: "o_eLrGr6Sqs".into(), duration: 9, video: true, ..Default::default() },
+        ];
+        ready(InnerTube::default().fill_lengths(&fake, songs.iter_mut()));
+        assert!(songs[0].duration > 0);
+        assert_eq!(songs[0].album.as_ref().map(|a| (a.id.as_str(), a.name.as_str())), Some(("MPREb_belO7bZVmAt", "Mimo najlepszych chęci")));
+        assert_eq!(body(&fake.asked()[0])["videoIds"], serde_json::json!(["hHZ4ej144rc"]));
     }
 
     /// The player is asked as visionOS 1.02, with its device and user agent, on www.youtube.com.
