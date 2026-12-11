@@ -505,6 +505,32 @@ pub(crate) fn suggestions(v: &Value) -> Vec<String> {
     rows.filter_map(|r| r["searchSuggestionRenderer"]["navigationEndpoint"]["searchEndpoint"]["query"].as_str()).map(String::from).collect()
 }
 
+/// Only profile links can be the video side of a split artist. Both kinds become
+/// artist records, so keep the distinction while matching the search pages.
+pub(crate) fn profile_ids(v: &Value) -> std::collections::HashSet<String> {
+    fn visit(v: &Value, ids: &mut std::collections::HashSet<String>) {
+        match v {
+            Value::Object(map) => {
+                if let Some(b) = map.get("browseEndpoint") {
+                    if str_at(b, "/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType") == Some("MUSIC_PAGE_TYPE_USER_CHANNEL") {
+                        if let Some(id) = str_at(b, "/browseId") {
+                            ids.insert(id.to_string());
+                        }
+                    }
+                }
+                for child in map.values() {
+                    visit(child, ids);
+                }
+            }
+            Value::Array(list) => list.iter().for_each(|child| visit(child, ids)),
+            _ => {}
+        }
+    }
+    let mut ids = std::collections::HashSet::new();
+    visit(&v["contents"], &mut ids);
+    ids
+}
+
 pub(crate) fn search(v: &Value) -> SearchResults {
     let mut found = SearchResults::default();
     for s in sections(v, "/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents") {
