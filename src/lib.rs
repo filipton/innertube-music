@@ -502,6 +502,13 @@ impl InnerTube {
     /// artists of a filtered search each (one page, about 20, of each) that it lacks. Asked side by side;
     /// then, side by side too, the lengths the unfiltered rows do not show and the added artists' pictures.
     pub async fn search<H: Http + Sync>(&self, http: &H, query: &str) -> Result<SearchResults, H::Error> {
+        self.search_in_parts(http, query, |_| {}).await
+    }
+
+    /// [`InnerTube::search`], with `first` given what the first requests found, before the lengths and
+    /// pictures are asked for: its albums and playlists are final, some songs lack their lengths and some
+    /// artists their pictures.
+    pub async fn search_in_parts<H: Http + Sync>(&self, http: &H, query: &str, first: impl FnOnce(&SearchResults)) -> Result<SearchResults, H::Error> {
         let ask = |filter: Option<&str>| {
             let mut body = json!({ "query": query });
             if let Some(f) = filter {
@@ -519,13 +526,16 @@ impl InnerTube {
         // videos. Those the first song credits or named as the query, give or take a typo, come first of
         // these, with their pages' pictures.
         let mut artists = merged(all.artists, ar.artists, |a| &a.id);
-        let first: Vec<String> = songs.first().map(|s| s.artists.iter().map(|a| a.id.clone()).collect()).unwrap_or_default();
+        let leading: Vec<String> = songs.first().map(|s| s.artists.iter().map(|a| a.id.clone()).collect()).unwrap_or_default();
         let unlisted = credited(&songs).into_iter().filter(|a| !artists.iter().any(|b| b.id == a.id));
-        let (mut pictured, others): (Vec<Artist>, Vec<Artist>) = unlisted.partition(|a| first.contains(&a.id) || close(query, &a.name));
-        both(self.fill_lengths(http, songs.iter_mut()), self.fill_pictures(http, &mut pictured)).await;
+        let (mut pictured, others): (Vec<Artist>, Vec<Artist>) = unlisted.partition(|a| leading.contains(&a.id) || close(query, &a.name));
+        let mut found = SearchResults { songs, albums: merged(all.albums, al.albums, |a| &a.id), artists: Vec::new(), playlists: all.playlists };
+        first(&SearchResults { artists: artists.iter().chain(&pictured).chain(&others).cloned().collect(), ..found.clone() });
+        both(self.fill_lengths(http, found.songs.iter_mut()), self.fill_pictures(http, &mut pictured)).await;
         artists.extend(pictured);
         artists.extend(others);
-        Ok(SearchResults { songs, albums: merged(all.albums, al.albums, |a| &a.id), artists, playlists: all.playlists })
+        found.artists = artists;
+        Ok(found)
     }
 
     async fn browse<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Value, H::Error> {
@@ -1247,6 +1257,20 @@ pub(crate) mod tests {
     }
 
     /// The four searches are in flight together: none waits for another's answer.
+    #[test]
+    fn a_searchs_first_part_comes_before_its_lengths_and_pictures() {
+        let pages = [fixture("artist"), fixture("artist_channel")];
+        let fake = Fake::answering(&[(200, &fixture("search_typo_all")), (200, &fixture("search_typo_songs")), (200, &fixture("search_albums")), (200, &fixture("search_typo_artists")), (200, &fixture("queue")), (200, &pages[0]), (200, &pages[1])]);
+        let mut part = None;
+        let found = ready(InnerTube::default().search_in_parts(&fake, "Mahpra", |p| part = Some((p.clone(), fake.asked().len())))).unwrap();
+        let (part, asked) = part.unwrap();
+        assert_eq!(asked, 4, "given before the lengths and pictures were asked for");
+        assert!(!part.albums.is_empty());
+        assert_eq!((&part.albums, &part.playlists), (&found.albums, &found.playlists), "its albums and playlists final");
+        let ids = |a: &[Artist]| a.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&part.artists), ids(&found.artists), "the same artists, some yet without pictures");
+    }
+
     #[test]
     fn searches_go_out_side_by_side() {
         let held = Holding::after(Vec::new());
