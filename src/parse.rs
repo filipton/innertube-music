@@ -367,7 +367,12 @@ fn list_item(item: &Value, labelled: bool) -> Option<Item> {
     }
     let (b, kind) = browse(item)?;
     let subtitle = cols.get(1).map_or(&[][..], Vec::as_slice);
-    linked(kind, b, title, thumb, if labelled { unlabelled(kind, subtitle) } else { subtitle })
+    let mut found = linked(kind, b, title, thumb, if labelled { unlabelled(kind, subtitle) } else { subtitle })?;
+    // A search's row names who made a playlist after its kind: "Playlist • Angel Journey • 281K views".
+    if let (Item::Playlist(p), true) = (&mut found, labelled) {
+        p.author = p.author.take().or_else(|| made_by(subtitle));
+    }
+    Some(found)
 }
 
 /// A card (`musicTwoRowItemRenderer`): a song when it plays a video, else the album, artist or
@@ -386,6 +391,18 @@ fn card(item: &Value) -> Option<Item> {
     }
     let (b, kind) = browse(item)?;
     linked(kind, b, title, thumb, &subtitle)
+}
+
+/// Who made a playlist, as its card's or row's subtitle names them: "Playlist • Angel Journey • 281K
+/// views" (a search's), "Playlist • Ada • 20 songs". None where the subtitle names no one.
+fn made_by(subtitle: &[Run]) -> Option<String> {
+    let mut parts = segments(subtitle).map(|s| joined(s));
+    if parts.next()? != "Playlist" {
+        return None;
+    }
+    let who = parts.next()?;
+    let counted = |t: &str| song_count(t).is_some() || t.ends_with(" views") || t.ends_with(" view") || t.ends_with(" videos");
+    (!who.is_empty() && !counted(&who)).then_some(who)
 }
 
 /// The album or artist a link to `browse_id` (`kind`) shows, titled `title`, with `subtitle`'s artists,
@@ -414,6 +431,7 @@ fn linked(kind: Leads, browse_id: &str, title: String, thumb: Option<String>, su
             id: browse_id.to_string(),
             title,
             description: Some(joined(subtitle)).filter(|d| !d.is_empty()),
+            author: made_by(subtitle),
             song_count: segments(subtitle).find_map(|s| song_count(&joined(s))),
             thumbnail: thumb,
             ..Default::default()
@@ -691,7 +709,10 @@ pub(crate) fn playlist(v: &Value, id: &str) -> (PlaylistPage, Option<String>) {
         id: id.to_string(),
         title: header.get("title").map(|t| joined(&runs(t))).unwrap_or_default(),
         description: header.pointer("/description/musicDescriptionShelfRenderer/description").map(|d| joined(&runs(d))).filter(|d| !d.is_empty()),
-        author: header.get("straplineTextOne").map(|t| joined(&runs(t))).filter(|o| !o.is_empty()),
+        // Older pages name who made it in a strapline, newer ones beside their avatars.
+        author: header.get("straplineTextOne").map(|t| joined(&runs(t)))
+            .or_else(|| str_at(header, "/facepile/avatarStackViewModel/text/content").map(String::from))
+            .filter(|o| !o.is_empty()),
         song_count: counted,
         thumbnail: header.get("thumbnail").and_then(thumbnail),
         own: sections(v, HEADERS).any(|s| s.get("musicEditablePlaylistDetailHeaderRenderer").is_some()),

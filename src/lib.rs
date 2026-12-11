@@ -1510,6 +1510,20 @@ pub(crate) mod tests {
         assert_eq!(tokens, [Value::Null, json!("T1"), json!("T2")]);
     }
 
+    /// A searched playlist names who made it, as its row does; so does its page, in either layout.
+    #[test]
+    fn a_playlist_names_who_made_it() {
+        let found = ready(InnerTube::default().search(&Fake::answering(&[(200, &fixture("search_all")), (200, "{}"), (200, "{}"), (200, "{}"), (200, "{}")]), "x")).unwrap();
+        assert_eq!(found.playlists[0].author.as_deref(), Some("TimeStats"));
+        let header = json!({ "contents": { "twoColumnBrowseResultsRenderer": { "tabs": [{ "tabRenderer": { "content": { "sectionListRenderer": { "contents": [{ "musicResponsiveHeaderRenderer": {
+            "title": { "runs": [{ "text": "Maphra All Songs" }] },
+            "secondSubtitle": { "runs": [{ "text": "352 views" }, { "text": " • " }, { "text": "13 tracks" }] },
+            "facepile": { "avatarStackViewModel": { "text": { "content": "ahytw7" } } }
+        } }] } } } }] } } });
+        let p = ready(InnerTube::default().playlist_header(&Fake::answering(&[(200, &header.to_string())]), "VLx")).unwrap();
+        assert_eq!((p.author.as_deref(), p.song_count), (Some("ahytw7"), Some(13)));
+    }
+
     /// youtube.com's library adds the playlists YouTube Music's leaves out: those saved from other
     /// channels and the account's own, but not "Liked videos" and "Watch later", which YouTube Music
     /// cannot open. Unanswered, YouTube Music's list stands alone.
