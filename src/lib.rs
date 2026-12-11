@@ -594,6 +594,11 @@ impl InnerTube {
         Ok(page)
     }
 
+    /// Playlist `id` (`VL...`) as its page's header shows it, its song count among them: one request.
+    pub async fn playlist_header<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Playlist, H::Error> {
+        Ok(parse::playlist(&self.browse(http, id).await?, id).0.playlist)
+    }
+
     /// Playlist `id` (`VL...`) and its songs, page after page to its end (at most [`PLAYLIST_PAGES`]).
     pub async fn playlist<H: Http + Sync>(&self, http: &H, id: &str) -> Result<PlaylistPage, H::Error> {
         self.playlist_in_parts(http, id, |_| {}).await
@@ -1037,6 +1042,15 @@ pub(crate) mod tests {
         let page = ready(InnerTube::default().album(&fake, "MPREb_K8qWMWVqXGi")).unwrap();
         assert_eq!(page.album.id, "MPREb_K8qWMWVqXGi");
         assert_eq!(body(&fake.asked()[0])["browseId"], "MPREb_K8qWMWVqXGi");
+    }
+
+    /// A playlist's header is its first page's, one request.
+    #[test]
+    fn a_playlists_header_is_one_request() {
+        let fake = Fake::answering(&[(200, &fixture("playlist"))]);
+        let p = ready(InnerTube::default().playlist_header(&fake, "VLOLAK5uy_lNVBcjNtiCwq-n95uoxJ-Gd4vsfMkyZNs")).unwrap();
+        assert_eq!((p.title.as_str(), p.song_count), ("Top songs", Some(150)));
+        assert_eq!(fake.asked().len(), 1);
     }
 
     /// An album page that lists its tracks as their music videos: the album's own playlist is asked, once,
