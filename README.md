@@ -85,7 +85,8 @@ Create a resolver with `Premium::default()` and keep it for the session. Use
 `premium.player(&yt, &http, video_id).await` to resolve each song.
 
 YouTube Music decides which formats the account can play for each song. The resolver prefers Opus
-(itag 774), then AAC (141). If neither works, it calls the standard player. If the media server
+(itag 774), then AAC (141). If YouTube offers neither, the resolver uses a direct Opus 251 URL
+from the same response when available. Otherwise it asks the standard player. If the media server
 refuses a URL after resolution, pass the failed stream to
 `premium.fallback(&yt, &http, video_id, stream).await` for the next available format.
 The resolver waits for an Opus refusal before running JavaScript for an AAC backup.
@@ -99,7 +100,7 @@ from `yt.channels(&http).await`. If the session has no channel list yet, the res
 before the first signed-in playback. Listing channels again refreshes the plan, including after an upgrade.
 
 For other plans, including unknown ones, the resolver asks YouTube Music about each song.
-If Music offers only standard audio, the extra request costs one round trip. QuickJS stays idle.
+When the resolver needs the standard player, the extra request costs one round trip.
 
 The first URL that needs JavaScript triggers a player download. QuickJS runs only during URL resolution.
 Later songs reuse the same functions without checking the player version. To keep them across restarts,

@@ -345,12 +345,27 @@ fn rate_limits_pause_music_without_discarding_the_player() {
 
 #[test]
 fn a_standard_only_song_does_not_hide_the_next_premium_song() {
-    let http = Fake::answering(&[(200, &fixture("player")), (200, &fixture("player")), (200, &direct_audio())]);
+    let standard = music(json!([{"itag":251,"url":"https://r.googlevideo.com/opus","mimeType":"audio/webm; codecs=\"opus\""}]));
+    let http = Fake::answering(&[(200, &standard), (200, &direct_audio()), (200, &fixture("player"))]);
     let yt = signed_in();
     let mut premium = Premium::default();
-    assert_eq!(ready(premium.player(&yt, &http, "one")).unwrap().format.itag, 251);
+    let stream = ready(premium.player(&yt, &http, "one")).unwrap();
+    assert_eq!(stream.format.itag, 251);
+    assert_eq!(http.asked().len(), 1);
     assert_eq!(ready(premium.player(&yt, &http, "two")).unwrap().format.itag, 774);
-    assert_eq!(http.asked().len(), 3);
+    assert_eq!(ready(premium.fallback(&yt, &http, "one", stream)).unwrap().format.itag, 251);
+    assert!(http.asked()[2].header("Cookie").is_none());
+}
+
+#[test]
+fn a_weaker_or_indirect_standard_stream_still_uses_the_standard_player() {
+    for (itag, url) in [(140, "https://r.googlevideo.com/aac"), (251, "https://r.googlevideo.com/audio?n=input")] {
+        let body = music(json!([{"itag":itag,"url":url,"mimeType":"audio/webm"}]));
+        let http = Fake::answering(&[(200, &body), (200, &fixture("player"))]);
+        let stream = ready(Premium::default().player(&signed_in(), &http, "v")).unwrap();
+        assert_eq!(stream.format.itag, 251);
+        assert_eq!(http.asked().len(), 2);
+    }
 }
 
 #[test]

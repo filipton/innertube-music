@@ -1,4 +1,4 @@
-//! Signed-in Music playback. Standard streams still go through `InnerTube::player`.
+//! Signed-in Music playback with a standard player fallback.
 mod script;
 #[cfg(test)]
 mod tests;
@@ -202,7 +202,15 @@ impl Premium {
         }
         let answer = self.request(yt, http, video).await?;
         let choices = candidates(&answer, &[774, 141]);
-        if choices.first()?.1.needs_script() && self.saved.is_none() {
+        let Some((_, preferred)) = choices.first() else {
+            // A plain 251 is already the standard player's first choice.
+            let plain = candidates(&answer, &[251, 140]);
+            if !matches!(plain.first(), Some((f, media)) if f["itag"] == 251 && !media.needs_script()) {
+                return None;
+            }
+            return self.stream(&answer, plain.into_iter().filter(|(_, media)| !media.needs_script()));
+        };
+        if preferred.needs_script() && self.saved.is_none() {
             if self.learn(http, asset(&answer)).await.is_none() {
                 self.invalidate();
             } else if let Some(updated) = self.request(yt, http, video).await {
