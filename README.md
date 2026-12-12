@@ -13,7 +13,11 @@ client behind ready futures sends them one after another: a search then takes as
 requests together, not as long as the slowest.
 
 Use `artist_header` for a name and picture. It takes one request, even for a channel with hundreds of
-videos. Use `artist` for the full page. For songs and playlists, `search_tracks` skips the album
+videos. Use `artist` for the full page. Use `artist_with_channel` to look for the artist's channel
+while the release lists load. The complete lists are used to verify a match.
+
+Use `search_listing` to load missing artist pictures on demand with `artist_header`.
+For songs and playlists, `search_tracks` skips the album
 search and extra picture requests. It keeps the same song order and artist credits as `search`.
 
 An album whose page lists some tracks as their music videos asks one more request, its own playlist,
@@ -58,8 +62,9 @@ One `InnerTube` value per session: it learns YouTube's visitor id from the first
 with every later request (music videos refuse to play without one). Keep `take_new_visitor()` and give
 it back with `set_visitor` in the next session: a new visitor is served a different Home.
 
-`InnerTube::radio` returns the song's watch queue as metadata. It does not resolve or fetch audio;
-call `player` for a track only when the user asks to play or download it.
+Use `InnerTube::song` for a single track's metadata. It requests one video and falls back to the
+radio queue if the song is missing. Use `InnerTube::radio` for the whole queue. Both return metadata.
+Call `player` for a track only when the user asks to play or download it.
 
 `Stream::format` is the pick (Opus 160 kbps where there is one); `Stream::formats` lists every plain
 audio format of the video, for a player that cannot play Opus in WebM (AAC in MP4 is itag 140).
