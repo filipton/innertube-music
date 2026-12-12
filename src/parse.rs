@@ -652,6 +652,15 @@ pub(crate) fn album_playlist(v: &Value) -> Option<&str> {
 /// Where an artist page's shelves are.
 const ARTIST_SHELVES: &str = "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents";
 
+/// A topic page with a different subscription channel and a canonical handle
+/// already points to its official YouTube channel.
+pub(crate) fn official_channel(v: &Value, id: &str) -> bool {
+    str_at(v, "/microformat/microformatDataRenderer/urlCanonical")
+        .is_some_and(|url| url.starts_with("https://music.youtube.com/@"))
+        && str_at(v, "/header/musicImmersiveHeaderRenderer/subscriptionButton/subscribeButtonRenderer/channelId")
+            .is_some_and(|channel| channel.starts_with("UC") && channel != id)
+}
+
 /// An artist page (`browse` of `UC...`, which is `id`). Albums and songs without artists of their own
 /// are the artist's. A channel without top songs (a profile's) shows its videos in a carousel instead.
 pub(crate) fn artist(v: &Value, id: &str) -> ArtistPage {
@@ -765,6 +774,18 @@ pub(crate) fn releases(v: &Value, artist: &Artist) -> Vec<Album> {
         Item::Album(a) => Some(credited_to(a, artist)),
         _ => None,
     }).collect()
+}
+
+/// A combined discography is usable only if the whole grid arrived, including
+/// every release the artist's shelves show. Preserve albums before singles.
+pub(crate) fn discography(v: &Value, page: &ArtistPage) -> Option<Vec<Album>> {
+    let items = sections(v, ARTIST_SHELVES).find_map(|s| s.pointer("/gridRenderer/items"))?.as_array()?;
+    let mut albums = releases(v, &page.artist);
+    if albums.is_empty() || albums.len() != items.len() || !page.albums.iter().all(|a| albums.iter().any(|b| a.id == b.id)) {
+        return None;
+    }
+    albums.sort_by_key(|a| matches!(a.release_type.as_deref(), Some("Single" | "EP")));
+    Some(albums)
 }
 
 /// The cards of a page that is one grid (a More's answer).

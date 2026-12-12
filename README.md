@@ -14,7 +14,10 @@ requests together, not as long as the slowest.
 
 Use `artist_header` for a name and picture. It takes one request, even for a channel with hundreds of
 videos. Use `artist` for the full page. Use `artist_with_channel` to look for the artist's channel
-while the release lists load. The complete lists are used to verify a match.
+while the release lists load. YouTube identifies some artists' official channels directly.
+For a separate profile, the full release list helps verify the match. If your client asks for the
+header and releases separately, pair `artist_summary` with `artist_releases`. The latter skips
+durations for top songs that the album listing won't show.
 
 Use `search_listing` to load missing artist pictures on demand with `artist_header`.
 For songs and playlists, `search_tracks` skips the album
