@@ -571,6 +571,7 @@ pub struct Suggestions {
 /// confirm you're not a bot", learned from the first answer; and the account, when signed in.
 #[derive(Default)]
 pub struct InnerTube {
+    country: Option<String>,
     lookups: Mutex<ArtistLookups>,
     #[cfg(feature = "premium")]
     plays: Mutex<premium::PendingPlays>,
@@ -592,6 +593,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl InnerTube {
+    /// Sets the two-letter country code for Home, searches and search suggestions.
+    /// Use a separate client for each country so cached results stay local to it.
+    pub fn with_country(country: &str) -> Self {
+        Self { country: Some(country.to_owned()), ..Self::default() }
+    }
+
     fn clear_session_caches(&self) {
         lock(&self.lookups).clear();
         #[cfg(feature = "premium")]
@@ -1065,13 +1072,19 @@ impl InnerTube {
         Ok(found)
     }
 
+    /// Both the suggestions and the full results use the same search market.
+    async fn search_request<H: Http + Sync>(&self, http: &H, endpoint: &str, body: Value, fields: &'static str) -> Result<Value, H::Error> {
+        let region = self.country.as_deref().map(|code| ("gl", code));
+        self.masked(Client { extra: region.as_slice(), ..WEB_REMIX }, http, endpoint, body, fields).await
+    }
+
     /// One page of `query`'s search, of the kinds `filter` asks for (all of them unset).
     fn search_page<'a, H: Http + Sync>(&'a self, http: &'a H, query: &str, filter: Option<&str>) -> impl Future<Output = Result<Value, H::Error>> + 'a {
         let mut body = json!({ "query": query });
         if let Some(f) = filter {
             body["params"] = f.into();
         }
-        self.masked(WEB_REMIX, http, "search", body, SEARCH_FIELDS)
+        self.search_request(http, "search", body, SEARCH_FIELDS)
     }
 
     /// The artists and profiles a search of `name` finds: those it lists and those its songs credit.
@@ -1459,7 +1472,7 @@ impl InnerTube {
     }
 
     async fn suggestion_page<H: Http + Sync>(&self, http: &H, typed: &str) -> Result<Value, H::Error> {
-        self.masked(WEB_REMIX, http, "music/get_search_suggestions", json!({ "input": typed }), SUGGESTION_FIELDS).await
+        self.search_request(http, "music/get_search_suggestions", json!({ "input": typed }), SUGGESTION_FIELDS).await
     }
 
     /// One song with its artwork and credits. The radio queue can still carry a
@@ -1491,7 +1504,7 @@ impl InnerTube {
     /// The home feed's shelves, page after page to its end (at most [`HOME_PAGES`]): the account's own
     /// when signed in, everyone's otherwise.
     pub async fn home<H: Http + Sync>(&self, http: &H) -> Result<Vec<Shelf>, H::Error> {
-        self.home_in(http, None).await
+        self.home_in(http, self.country.as_deref()).await
     }
 
     /// Requests Home for a two-letter country code such as `JP`. None lets YouTube choose.
@@ -1829,6 +1842,7 @@ pub(crate) mod tests {
             assert_eq!(r.url, "https://music.youtube.com/youtubei/v1/search?prettyPrint=false");
             assert_eq!(body(r)["context"]["client"]["clientName"], "WEB_REMIX");
             assert_eq!(body(r)["query"], "daft punk");
+            assert!(body(r)["context"]["client"].get("gl").is_none());
             assert!(r.header("Cookie").is_none() && r.header("Authorization").is_none(), "signed out");
         }
         assert!(lengths[0].url.contains("/music/get_queue"));
@@ -2008,6 +2022,25 @@ pub(crate) mod tests {
         let page = ready(InnerTube::default().album(&Fake::answering(&[(200, &album)]), "MPREb_K8qWMWVqXGi")).unwrap();
         assert!(page.songs[0].liked);
         assert!(page.songs[1..].iter().all(|s| !s.liked), "the others not");
+    }
+
+    #[test]
+    fn discovery_country_stays_on_search_suggestions_and_home() {
+        let fake = Fake::with(vec![ok("suggestions"), ok("search_all"), ok("search_songs"), ok("search_albums"), ok("search_artists"), ok("queue"), ok("home"), ok("home_more"), ok("queue")]);
+        let yt = InnerTube::with_country("JP");
+        ready(yt.suggestions(&fake, "pink")).unwrap();
+        ready(yt.search(&fake, "daft punk")).unwrap();
+        ready(yt.home(&fake)).unwrap();
+        let asked = fake.asked();
+        assert_eq!(asked.len(), 9);
+        for r in &asked {
+            let client = &body(r)["context"]["client"];
+            if r.url.contains("/music/get_queue") {
+                assert!(client.get("gl").is_none());
+            } else {
+                assert_eq!(client["gl"], "JP", "{}", r.url);
+            }
+        }
     }
 
     #[test]

@@ -35,7 +35,9 @@ artist's own channel with its videos credited to the artist, and `artist_of` goe
 channel's page lists all its videos: YouTube Music's newest 180, then youtube.com's older ones.
 
 Use `home_in(&http, Some("JP"))` to request recommendations for Japan on every page of Home.
-YouTube Music can still include local picks. Use `home(&http)` to let YouTube choose the country.
+YouTube Music can still include local picks. To use the same country for `home`, searches and search
+suggestions, create the client with `InnerTube::with_country("JP")`. With `InnerTube::default()`,
+YouTube chooses the country. Playback uses the same requests either way.
 
 YouTube Music returns up to 100 songs per playlist page. Use `playlist_in_parts` to show the songs
 as each page arrives.
