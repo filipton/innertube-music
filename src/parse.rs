@@ -139,6 +139,14 @@ pub struct SearchResults {
     pub playlists: Vec<Playlist>,
 }
 
+impl SearchResults {
+    /// An unambiguous exact artist match in a suggestion preview.
+    pub fn preview_artist(&self, query: &str) -> Option<&str> {
+        let [artist] = self.artists.as_slice() else { return None };
+        crate::link::same_name(query, &artist.name).then_some(&artist.id)
+    }
+}
+
 /// An album and its songs, which carry the album's name, year and, where they lack their own, its
 /// thumbnail and artist.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -602,9 +610,25 @@ fn responsive_header(v: &Value) -> Option<&Value> {
 /// Where an album's or a playlist's page keeps its header.
 const HEADERS: &str = "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents";
 
-/// The songs of a two-column browse page's first shelf named `shelf`.
-fn listed_songs(v: &Value, shelf: &str) -> Vec<Song> {
-    songs(sections(v, LISTS).filter_map(|s| s.get(shelf)).flat_map(|s| shelf_items(s, false)))
+/// A video row on an album carries the recording's duration and track credits.
+fn recording(row: &Value) -> Option<&str> {
+    let items = row.pointer("/menu/menuRenderer/items")?.as_array()?;
+    items.iter().find_map(|item| {
+        let id = str_at(item, "/menuNavigationItemRenderer/navigationEndpoint/browseEndpoint/browseId")?.strip_prefix("MPTC")?;
+        (id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))).then_some(id)
+    })
+}
+
+fn album_song(row: &Value, playlist: Option<&str>) -> Option<Song> {
+    let row = row.get("musicResponsiveListItemRenderer")?;
+    let Item::Song(mut song) = list_item(row, false)? else { return None };
+    if playlist.is_some() && song.video && song.duration > 0 {
+        if let Some(id) = recording(row).filter(|id| *id != song.video_id) {
+            song.video_id = id.to_string();
+            song.video = false;
+        }
+    }
+    Some(song)
 }
 
 /// Where an album's or a playlist's page keeps its lists.
@@ -626,7 +650,9 @@ pub(crate) fn album(v: &Value, id: &str) -> AlbumPage {
             None => {}
         }
     }
-    let mut songs = listed_songs(v, "musicShelfRenderer");
+    let playlist = album_playlist(v);
+    let mut songs: Vec<_> = sections(v, LISTS).flat_map(|s| sections(s, "/musicShelfRenderer/contents"))
+        .filter_map(|row| album_song(row, playlist)).collect();
     for (i, s) in songs.iter_mut().enumerate() {
         s.track = i as u32 + 1;
         s.album = Some(AlbumLink { id: album.id.clone(), name: album.title.clone() });
@@ -798,7 +824,7 @@ fn grid(v: &Value) -> impl Iterator<Item = Item> + '_ {
 /// rows after them.
 pub(crate) fn playlist(v: &Value, id: &str) -> (PlaylistPage, Option<String>) {
     let header = responsive_header(v).unwrap_or(&Value::Null);
-    let songs = listed_songs(v, "musicPlaylistShelfRenderer");
+    let songs = songs(sections(v, LISTS).filter_map(|s| s.get("musicPlaylistShelfRenderer")).flat_map(|s| shelf_items(s, false)));
     let more = more_rows(sections(v, LISTS).find_map(|s| s.pointer("/musicPlaylistShelfRenderer/contents")));
     // "150 songs • 11+ hours", or with its views first: "9M views • 248 tracks • 19 hours".
     let counted = header.get("secondSubtitle").map(runs).and_then(|r| segments(&r).find_map(|s| song_count(&joined(s))));

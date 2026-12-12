@@ -165,13 +165,13 @@ macro_rules! column_text {
 }
 
 macro_rules! rows {
-    () => { concat!(
+    ($($menu:literal)?) => { concat!(
         "musicResponsiveListItemRenderer(playlistItemData,flexColumns(musicResponsiveListItemFlexColumnRenderer(", column_text!(), ")),",
         "fixedColumns(musicResponsiveListItemFixedColumnRenderer(", column_text!(), ")),",
         "thumbnail(musicThumbnailRenderer(thumbnail(thumbnails(url)))),badges,navigationEndpoint,",
         "overlay(musicItemThumbnailOverlayRenderer(content(musicPlayButtonRenderer(playNavigationEndpoint(",
         "watchEndpoint(watchEndpointMusicSupportedConfigs(watchEndpointMusicConfig(musicVideoType)))))))),",
-        "menu(menuRenderer(topLevelButtons(likeButtonRenderer(likeStatus)))))"
+        "menu(menuRenderer(", $($menu,)? "topLevelButtons(likeButtonRenderer(likeStatus)))))"
     ) };
 }
 
@@ -190,7 +190,8 @@ const QUEUE_FIELDS: &str = reply!(
 const VIDEO_FIELDS: &str = reply!("onResponseReceivedActions(reloadContinuationItemsCommand(", video_items!(), "),appendContinuationItemsAction(", video_items!(), "))");
 const RECORD_FIELDS: &str = reply!(
     "contents(twoColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(musicResponsiveHeaderRenderer,musicEditablePlaylistDetailHeaderRenderer))))),",
-    "secondaryContents(sectionListRenderer(contents(musicShelfRenderer(contents(", rows!(), ")),musicPlaylistShelfRenderer(contents(continuationItemRenderer,", rows!(), ")))))))"
+    "secondaryContents(sectionListRenderer(contents(musicShelfRenderer(contents(",
+    rows!("items(menuNavigationItemRenderer(navigationEndpoint(browseEndpoint(browseId)))),"), ")),musicPlaylistShelfRenderer(contents(continuationItemRenderer,", rows!(), ")))))))"
 );
 const PLAYLIST_MORE_FIELDS: &str = reply!("onResponseReceivedActions(appendContinuationItemsAction(continuationItems(continuationItemRenderer,", rows!(), ")))");
 macro_rules! suggestion_rows {
@@ -205,7 +206,8 @@ const SUGGESTION_FIELDS: &str = reply!(
 );
 const SEARCH_FIELDS: &str = reply!(
     "contents(tabbedSearchResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(",
-    "itemSectionRenderer(contents(", rows!(), ")),musicShelfRenderer(contents(", rows!(), ")),musicCardShelfRenderer)))))))"
+    "itemSectionRenderer(contents(", rows!(), ")),musicShelfRenderer(contents(", rows!(), ")),",
+    "musicCardShelfRenderer(title,subtitle,thumbnail,subtitleBadges,buttons,menu,onTap,thumbnailOverlay,contents(", rows!(), ")))))))))"
 );
 const RELEASE_FIELDS: &str = reply!(
     "contents(singleColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(gridRenderer(items(",
@@ -215,8 +217,12 @@ const RELEASE_FIELDS: &str = reply!(
 const ARTIST_PAGE_FIELDS: &str = reply!(
     "microformat(microformatDataRenderer(urlCanonical)),header(musicImmersiveHeaderRenderer(title,thumbnail,",
     "subscriptionButton(subscribeButtonRenderer(channelId))),musicVisualHeaderRenderer(title,thumbnail,foregroundThumbnail)),contents(singleColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(",
-    "musicShelfRenderer(contents(", rows!(), ")),musicCarouselShelfRenderer(header,contents(musicTwoRowItemRenderer(",
-    "title,subtitle,thumbnailRenderer,navigationEndpoint,subtitleBadges,menu(menuRenderer(topLevelButtons(likeButtonRenderer(likeStatus))))))),",
+    "musicShelfRenderer(contents(", rows!(), ")),musicCarouselShelfRenderer(header(musicCarouselShelfBasicHeaderRenderer(",
+    "moreContentButton(buttonRenderer(navigationEndpoint(browseEndpoint(browseId,params)))))),contents(musicTwoRowItemRenderer(",
+    "title(runs(text)),subtitle(runs(text,navigationEndpoint(browseEndpoint(browseId,browseEndpointContextSupportedConfigs(browseEndpointContextMusicConfig(pageType)))))),",
+    "thumbnailRenderer(musicThumbnailRenderer(thumbnail(thumbnails(url)))),navigationEndpoint(watchEndpoint(videoId),",
+    "browseEndpoint(browseId,browseEndpointContextSupportedConfigs(browseEndpointContextMusicConfig(pageType)))),",
+    "subtitleBadges,menu(menuRenderer(topLevelButtons(likeButtonRenderer(likeStatus))))))),",
     "musicDescriptionShelfRenderer(description))))))))"
 );
 
@@ -482,13 +488,19 @@ pub enum Rotated {
 struct Overview {
     official_channel: bool,
     page: ArtistPage,
-    releases: Vec<Value>,
+    releases: Releases,
     videos: Option<Value>,
+}
+
+// Keep the first page intact so a preview cannot change the evidence for matching channels.
+enum Releases {
+    Shelves(Vec<Value>),
+    Grid(Vec<Album>),
 }
 
 impl Overview {
     fn parse(v: &Value, id: &str) -> Self {
-        Self { official_channel: parse::official_channel(v, id), page: parse::artist(v, id), releases: parse::all_releases(v), videos: parse::all_videos(v) }
+        Self { official_channel: parse::official_channel(v, id), page: parse::artist(v, id), releases: Releases::Shelves(parse::all_releases(v)), videos: parse::all_videos(v) }
     }
 }
 
@@ -737,7 +749,12 @@ impl InnerTube {
         let mut early = std::pin::pin!(async {
             let Ok(page) = self.search_suggestions(http, query).await else { return };
             if let Some(found) = self.search_preview(http, page).await {
+                let artist = found.preview_artist(query).map(str::to_owned);
                 preview(found);
+                // The same overview can verify a namesake and open the artist.
+                if let Some(id) = artist {
+                    let _ = self.artist_summary(http, &id).await;
+                }
             }
         });
         let mut done = None;
@@ -1129,9 +1146,8 @@ impl InnerTube {
         self.masked(WEB_REMIX, http, "browse", json!({ "browseId": id }), RECORD_FIELDS).await
     }
 
-    /// Album `id` (`MPREb_...`) and its songs. A track YouTube lists as its music video is the album's
-    /// song where the album's own playlist (one request, asked only then) has it: the video's sound and
-    /// length are not the record's, so its lyrics and analysis would not fit it.
+    /// Album `id` (`MPREb_...`) and its songs. A video row's credits identify the recording.
+    /// When credits are missing, look up the recording on the album's own playlist.
     pub async fn album<H: Http + Sync>(&self, http: &H, id: &str) -> Result<AlbumPage, H::Error> {
         let v = self.record(http, id).await?;
         let mut page = parse::album(&v, id);
@@ -1214,14 +1230,13 @@ impl InnerTube {
             result
         }).await?;
         let mut overview = Overview::parse(&value, id);
-        if !overview.releases.is_empty() && overview.releases.iter().all(|body| body["browseId"] == grid_id) {
+        if matches!(&overview.releases, Releases::Shelves(shelves) if !shelves.is_empty() && shelves.iter().all(|body| body["browseId"] == grid_id)) {
             let grid = match answer {
                 Some(ready) => ready,
                 None => grid.await,
             };
             if let Some(albums) = grid.ok().and_then(|v| parse::discography(&v, &overview.page)) {
-                overview.page.albums = albums;
-                overview.releases.clear();
+                overview.releases = Releases::Grid(albums);
             }
         }
         Ok(Arc::new(overview))
@@ -1257,7 +1272,14 @@ impl InnerTube {
     }
 
     async fn release_shelves<H: Http + Sync>(&self, http: &H, albums: &mut Vec<Album>, overview: &Overview) {
-        let lists = join_all(overview.releases.iter().map(|body| self.masked(WEB_REMIX, http, "browse", body.clone(), RELEASE_FIELDS)).collect()).await;
+        let shelves = match &overview.releases {
+            Releases::Grid(grid) => {
+                albums.clone_from(grid);
+                return;
+            }
+            Releases::Shelves(shelves) => shelves,
+        };
+        let lists = join_all(shelves.iter().map(|body| self.masked(WEB_REMIX, http, "browse", body.clone(), RELEASE_FIELDS)).collect()).await;
         let mut releases: Vec<Album> = lists.into_iter().filter_map(Result::ok).flat_map(|l| parse::releases(&l, &overview.page.artist)).collect();
         if !releases.is_empty() {
             releases.append(albums);
@@ -1852,6 +1874,31 @@ pub(crate) mod tests {
         assert_eq!(fake.asked().len(), 1);
     }
 
+    #[test]
+    fn album_credits_identify_the_recording_in_one_request() {
+        let mut v: Value = serde_json::from_str(&fixture("album_videos")).unwrap();
+        let rows = "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents/0/musicShelfRenderer/contents";
+        v.pointer_mut(rows).unwrap().as_array_mut().unwrap().truncate(1);
+        for (credits, released, recording) in [
+            ("MPTCabcdefghijk", true, true), ("MPTCshort", true, false), ("MPTCMe7TJDHCELk", true, false),
+            ("MPREabcdefghijk", true, false), ("MPTCabcdefghijk", false, false),
+        ] {
+            let mut answer = v.clone();
+            if !released {
+                answer.pointer_mut("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents").unwrap().as_array_mut().unwrap().clear();
+            }
+            answer.pointer_mut(rows).unwrap()[0]["musicResponsiveListItemRenderer"]["menu"] =
+                json!({"menuRenderer":{"items":[{"menuNavigationItemRenderer":{"navigationEndpoint":{"browseEndpoint":{"browseId":credits}}}}]}});
+            let fake = Fake::answering(&[(200, &answer.to_string()), (200, "{}")]);
+            let page = ready(InnerTube::default().album(&fake, "MPREb_WJjOQ3cXgzB")).unwrap();
+            let song = &page.songs[0];
+            assert_eq!(song.video, !recording);
+            assert_eq!(song.video_id, if recording { "abcdefghijk" } else { "Me7TJDHCELk" });
+            assert_eq!(fake.asked().len(), if recording || !released { 1 } else { 2 });
+            assert!(fake.asked()[0].header("X-Goog-FieldMask").unwrap().contains("menuNavigationItemRenderer"));
+        }
+    }
+
     /// An album page that lists its tracks as their music videos: the album's own playlist is asked, once,
     /// and a track it has by the same title and artist plays as that song; the others stay the videos
     /// they were.
@@ -1991,6 +2038,18 @@ pub(crate) mod tests {
         assert_eq!(body(&requests[1])["videoIds"], json!(["80LhtHY_fHw"]));
         assert_eq!(requests[1].header("X-Goog-FieldMask"), Some(QUEUE_FIELDS));
         assert_eq!(result, ready(InnerTube::default().search(&Progressive::new(&[]).full, "pink flo")).unwrap());
+    }
+
+    #[test]
+    fn exact_preview_starts_the_artist_while_search_is_pending() {
+        let http = Progressive::new(&[(200, &fixture("suggestions"))]);
+        let (preview, full) = http.run("pink floyd");
+        let artist = &preview.unwrap().artists[0];
+        let requests = http.preview.asked();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(body(&requests[1])["browseId"], artist.id);
+        assert_eq!(body(&requests[2])["browseId"], format!("MPAD{}", artist.id));
+        assert!(!full.albums.is_empty(), "a slow artist page cannot delay search");
     }
 
     #[test]
@@ -2579,7 +2638,11 @@ pub(crate) mod tests {
         rows.push(extra);
         let grid = json!({"contents":{"singleColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[{"gridRenderer":{"items":rows}}]}}}}]}}});
         let fake = Fake::answering(&[(200, &artist.to_string()), (200, &grid.to_string()), (200, &fixture("queue"))]);
-        let (page, channel) = ready(InnerTube::default().artist_with_channel(&fake, id)).unwrap();
+        let api = InnerTube::default();
+        ready(api.artist_summary(&fake, id)).unwrap();
+        let checked = ready(api.lookup_artist(&fake, id, &[])).unwrap();
+        assert!(!checked.page.albums.iter().any(|a| a.id == "MPREextra"), "a preview must leave search the same evidence for namesakes");
+        let (page, channel) = ready(api.artist_with_channel(&fake, id)).unwrap();
         assert!(channel.is_none());
         assert!(page.albums.iter().any(|a| a.id == "MPREextra"));
         let requests = fake.asked();

@@ -19,12 +19,16 @@ For a separate profile, the full release list helps verify the match. If your cl
 header and releases separately, pair `artist_summary` with `artist_releases`. The latter skips
 durations for top songs that the album listing won't show.
 
+Use `search_progressive` to show matches from suggestions while the full search runs.
+If the preview shows one artist whose name matches the query exactly, the client also starts
+loading that artist's page and releases. The full search never waits for the preview.
+
 Use `search_listing` to load missing artist pictures on demand with `artist_header`.
 For songs and playlists, `search_tracks` skips the album
 search and extra picture requests. It keeps the same song order and artist credits as `search`.
 
-An album whose page lists some tracks as their music videos asks one more request, its own playlist,
-whose songs replace those videos.
+YouTube sometimes lists a music video on an album. The client uses the track credits to find
+the album recording. If the credits omit the recording, the client checks the album's playlist.
 
 YouTube Music can keep one person on two pages: an artist's, with the releases, and a channel of the
 same name, with the videos. A channel counts as the artist's own only when one of its videos is titled
