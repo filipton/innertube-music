@@ -34,6 +34,9 @@ with one of the artist's releases (`link`). A search lists the artist alone. `ch
 artist's own channel with its videos credited to the artist, and `artist_of` goes the other way. A
 channel's page lists all its videos: YouTube Music's newest 180, then youtube.com's older ones.
 
+Use `home_in(&http, Some("JP"))` to request recommendations for Japan on every page of Home.
+YouTube Music can still include local picks. Use `home(&http)` to let YouTube choose the country.
+
 YouTube Music returns up to 100 songs per playlist page. Use `playlist_in_parts` to show the songs
 as each page arrives.
 

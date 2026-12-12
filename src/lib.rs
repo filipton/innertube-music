@@ -99,7 +99,7 @@ enum Search<F> {
 
 /// One InnerTube client as YouTube knows it.
 #[derive(Clone, Copy)]
-struct Client {
+struct Client<'a> {
     name: &'static str,
     version: &'static str,
     /// `X-YouTube-Client-Name`.
@@ -108,7 +108,7 @@ struct Client {
     /// None: the HTTP client's own.
     user_agent: Option<&'static str>,
     /// More `context.client` fields.
-    device: &'static [(&'static str, &'static str)],
+    extra: &'a [(&'static str, &'a str)],
     /// Only browser clients receive a signed-in session.
     signs_in: bool,
     /// Signed in, served as the channel chosen ([`InnerTube::set_channel`]).
@@ -118,13 +118,13 @@ struct Client {
 }
 
 /// music.youtube.com's web client (yt-dlp `web_music`): search, browse and the account.
-const WEB_REMIX: Client = Client { name: "WEB_REMIX", version: "1.20260707.12.00", number: "67", host: "music.youtube.com", user_agent: None, device: &[], signs_in: true, as_channel: true, fields: None };
+const WEB_REMIX: Client = Client { name: "WEB_REMIX", version: "1.20260707.12.00", number: "67", host: "music.youtube.com", user_agent: None, extra: &[], signs_in: true, as_channel: true, fields: None };
 
 /// youtube.com's web client: only its channel switcher lists the account's channels, all of them.
 /// The `params` of a youtube.com channel's videos tab.
 const VIDEOS_TAB: &str = "EgZ2aWRlb3PyBgQKAjoA";
 
-const WEB: Client = Client { name: "WEB", version: "2.20260707.01.00", number: "1", host: "www.youtube.com", user_agent: None, device: &[], signs_in: true, as_channel: false, fields: None };
+const WEB: Client = Client { name: "WEB", version: "2.20260707.01.00", number: "1", host: "www.youtube.com", user_agent: None, extra: &[], signs_in: true, as_channel: false, fields: None };
 
 /// A playlist's id as its changes name it: its browse id without the `VL`.
 fn listed(id: &str) -> &str {
@@ -239,9 +239,9 @@ const PLAYER_FIELDS: &str = "responseContext(visitorData),playabilityStatus(stat
 /// The visionOS builds asked for streams, in order (yt-dlp `visionos` is 1.02; 1.03 and 1.01 are its
 /// siblings that zemer-app found serving whole songs when 0.1 was retired on 2026-10-07).
 const VISIONOS: [Client; 3] = [
-    Client { name: "VISIONOS", version: "1.02", number: "101", host: "www.youtube.com", user_agent: Some(VISIONOS_UA), device: VISIONOS_DEVICE, signs_in: false, as_channel: false, fields: Some(PLAYER_FIELDS) },
-    Client { name: "VISIONOS", version: "1.03", number: "101", host: "www.youtube.com", user_agent: Some(VISIONOS_UA), device: VISIONOS_DEVICE, signs_in: false, as_channel: false, fields: Some(PLAYER_FIELDS) },
-    Client { name: "VISIONOS", version: "1.01", number: "101", host: "www.youtube.com", user_agent: Some(VISIONOS_UA), device: VISIONOS_DEVICE, signs_in: false, as_channel: false, fields: Some(PLAYER_FIELDS) },
+    Client { name: "VISIONOS", version: "1.02", number: "101", host: "www.youtube.com", user_agent: Some(VISIONOS_UA), extra: VISIONOS_DEVICE, signs_in: false, as_channel: false, fields: Some(PLAYER_FIELDS) },
+    Client { name: "VISIONOS", version: "1.03", number: "101", host: "www.youtube.com", user_agent: Some(VISIONOS_UA), extra: VISIONOS_DEVICE, signs_in: false, as_channel: false, fields: Some(PLAYER_FIELDS) },
+    Client { name: "VISIONOS", version: "1.01", number: "101", host: "www.youtube.com", user_agent: Some(VISIONOS_UA), extra: VISIONOS_DEVICE, signs_in: false, as_channel: false, fields: Some(PLAYER_FIELDS) },
 ];
 
 /// Where a youtube.com session's cookies are rotated, and the body it expects.
@@ -264,14 +264,14 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-impl Client {
+impl Client<'_> {
     /// The request of `endpoint` with `fields` beside the client's context, as `visitor` if known, signed
     /// in with `cookies` when given, then served as `channel` (a page id) when named.
     fn request(&self, endpoint: &str, fields: Value, visitor: Option<&str>, cookies: Option<&Cookies>, channel: Option<&str>) -> Request {
         let origin = format!("https://{}", self.host);
         let user_agent = self.user_agent.or(cookies.map(|_| BROWSER_UA));
         let mut client = json!({ "clientName": self.name, "clientVersion": self.version, "hl": "en" });
-        for (k, v) in self.device {
+        for (k, v) in self.extra {
             client[*k] = (*v).into();
         }
         if let Some(ua) = self.user_agent {
@@ -656,7 +656,7 @@ impl InnerTube {
 
     /// `client`'s answer to `endpoint` once, parsed; an error status is [`Error::Status`]. Learns the
     /// visitor id and, signed in, the rotated cookies.
-    async fn call_once<H: Http + Sync>(&self, client: &Client, http: &H, endpoint: &str, fields: Value) -> Result<Value, H::Error> {
+    async fn call_once<H: Http + Sync>(&self, client: &Client<'_>, http: &H, endpoint: &str, fields: Value) -> Result<Value, H::Error> {
         let cookies = self.cookies().filter(|_| client.signs_in);
         let channel = lock(&self.channel).clone().filter(|_| client.as_channel);
         let r = http.send(client.request(endpoint, fields, self.visitor().as_deref(), cookies.as_ref(), channel.as_deref())).await.map_err(Error::Transport)?;
@@ -679,7 +679,7 @@ impl InnerTube {
     /// [`InnerTube::call_once`]; signed in, an answer refused (401) or given as to a visitor is asked once
     /// more after the cookies are rotated. Refused again after a rotation YouTube accepted, the session
     /// has ended; its cookies stay for the caller to keep.
-    async fn call<H: Http + Sync>(&self, client: &Client, http: &H, endpoint: &str, fields: Value) -> Result<Value, H::Error> {
+    async fn call<H: Http + Sync>(&self, client: &Client<'_>, http: &H, endpoint: &str, fields: Value) -> Result<Value, H::Error> {
         let signed = client.signs_in && self.cookies().is_some();
         let refused = |r: &Result<Value, H::Error>| matches!(r, Err(Error::Status(401))) || matches!(r, Ok(v) if parse::logged_out(v));
         let first = self.call_once(client, http, endpoint, fields.clone()).await;
@@ -753,7 +753,7 @@ impl InnerTube {
     }
 
     /// YouTube rejects an entire field mask if one field has been retired.
-    async fn masked<H: Http + Sync>(&self, base: Client, http: &H, endpoint: &str, body: Value, fields: &'static str) -> Result<Value, H::Error> {
+    async fn masked<H: Http + Sync>(&self, base: Client<'_>, http: &H, endpoint: &str, body: Value, fields: &'static str) -> Result<Value, H::Error> {
         let client = Client { fields: Some(fields), ..base };
         match self.call(&client, http, endpoint, body.clone()).await {
             Err(Error::Status(400)) => self.call(&base, http, endpoint, body).await,
@@ -1491,10 +1491,18 @@ impl InnerTube {
     /// The home feed's shelves, page after page to its end (at most [`HOME_PAGES`]): the account's own
     /// when signed in, everyone's otherwise.
     pub async fn home<H: Http + Sync>(&self, http: &H) -> Result<Vec<Shelf>, H::Error> {
-        let (mut shelves, mut next) = parse::feed(&self.browse(http, "FEmusic_home").await?);
+        self.home_in(http, None).await
+    }
+
+    /// Requests Home for a two-letter country code such as `JP`. None lets YouTube choose.
+    /// The preference follows only this feed's browse requests, including its continuations.
+    pub async fn home_in<H: Http + Sync>(&self, http: &H, country: Option<&str>) -> Result<Vec<Shelf>, H::Error> {
+        let region = country.map(|code| ("gl", code));
+        let client = Client { extra: region.as_slice(), ..WEB_REMIX };
+        let (mut shelves, mut next) = parse::feed(&self.call(&client, http, "browse", json!({ "browseId": "FEmusic_home" })).await?);
         for _ in 1..HOME_PAGES {
             let Some(token) = next.take() else { break };
-            let (more, after) = parse::feed(&self.call(&WEB_REMIX, http, "browse", json!({ "continuation": token })).await?);
+            let (more, after) = parse::feed(&self.call(&client, http, "browse", json!({ "continuation": token })).await?);
             shelves.extend(more);
             next = after;
         }
@@ -2807,14 +2815,22 @@ pub(crate) mod tests {
         let mut middle: Value = serde_json::from_str(&fixture("home_more")).unwrap();
         middle["continuationContents"]["sectionListContinuation"]["continuations"] = json!([{ "nextContinuationData": { "continuation": "THIRD" } }]);
         let middle = Response { status: 200, body: middle.to_string().into_bytes(), set_cookies: Vec::new() };
-        let fake = Fake::with(vec![ok("home"), middle, ok("home_more")]);
-        let shelves = ready(InnerTube::default().home(&fake)).unwrap();
-        let titles: Vec<&str> = shelves.iter().map(|s| s.title.as_str()).collect();
-        assert_eq!(titles, ["Quick picks", "All hits", "Party music", "New releases", "Party music", "New releases"]);
-        let asked = fake.asked();
-        assert_eq!(body(&asked[0])["browseId"], "FEmusic_home");
-        assert_eq!((body(&asked[1])["continuation"].as_str(), body(&asked[2])["continuation"].as_str()), (Some("FIXTURE_CONTINUATION"), Some("THIRD")));
-        assert!(asked[3..].iter().all(|r| !r.url.contains("/browse")), "the last page names no more");
+        for country in [None, Some("JP")] {
+            let fake = Fake::with(vec![ok("home"), middle.clone(), ok("home_more")]);
+            let shelves = ready(InnerTube::default().home_in(&fake, country)).unwrap();
+            let titles: Vec<&str> = shelves.iter().map(|s| s.title.as_str()).collect();
+            assert_eq!(titles, ["Quick picks", "All hits", "Party music", "New releases", "Party music", "New releases"]);
+            let asked = fake.asked();
+            assert_eq!(body(&asked[0])["browseId"], "FEmusic_home");
+            assert_eq!((body(&asked[1])["continuation"].as_str(), body(&asked[2])["continuation"].as_str()), (Some("FIXTURE_CONTINUATION"), Some("THIRD")));
+            assert!(asked[3..].iter().all(|r| !r.url.contains("/browse")), "the last page names no more");
+            for r in &asked {
+                let request = body(r);
+                let client = &request["context"]["client"];
+                assert_eq!(client["hl"], "en");
+                assert_eq!(client.get("gl"), country.filter(|_| r.url.contains("/browse")).map(Value::from).as_ref());
+            }
+        }
     }
 
     /// Home's song rows show no length: one queue request gives every one of them its own.
