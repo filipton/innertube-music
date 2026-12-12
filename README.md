@@ -22,6 +22,7 @@ durations for top songs that the album listing won't show.
 Use `search_progressive` to show matches from suggestions while the full search runs.
 If the preview shows one artist whose name matches the query exactly, the client also starts
 loading that artist's page and releases. The full search never waits for the preview.
+The artist page reuses track lengths and album links from search results with the same video IDs.
 
 Use `search_listing` to load missing artist pictures on demand with `artist_header`.
 For songs and playlists, `search_tracks` skips the album

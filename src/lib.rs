@@ -945,7 +945,7 @@ impl InnerTube {
             let photos = join_all(portraits.iter().map(|id| self.artist_header(http, id)).collect());
             let credits = async {
                 // Checking the credits needs no album results.
-                let ((linked, looked), albums) = both(self.linked_channels(http, &alike, &profiles, &found.songs), remaining_albums).await;
+                let ((linked, looked), albums) = both(self.linked_channels(http, &alike, &profiles), remaining_albums).await;
                 if !tracks_only {
                     found.albums = merged(all.albums, albums?.0.albums, |a| &a.id);
                 }
@@ -998,6 +998,13 @@ impl InnerTube {
         if let Some(known) = details.get() {
             apply_details(&mut found.songs, known);
         }
+        // A preview can finish the artist overview before the search knows the lengths.
+        let mut recent = lock(&self.lookups);
+        if recent.generation == generation && !recent.pages.is_empty() {
+            let pages = recent.pages.iter_mut().filter(|p| p.fresh() && !p.overview.page.albums.is_empty())
+                .filter_map(|p| Arc::get_mut(&mut p.overview));
+            apply_details(pages.flat_map(|p| &mut p.page.top_songs), &found.songs);
+        }
         Ok(found)
     }
 
@@ -1024,7 +1031,7 @@ impl InnerTube {
         Ok(artists)
     }
 
-    async fn lookup_artist<H: Http + Sync>(&self, http: &H, id: &str, songs: &[Song]) -> Result<Arc<Overview>, H::Error> {
+    async fn lookup_artist<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Arc<Overview>, H::Error> {
         let generation = {
             let recent = lock(&self.lookups);
             if let Some(page) = recent.get(id) {
@@ -1032,11 +1039,7 @@ impl InnerTube {
             }
             recent.generation
         };
-        let mut overview = Overview::parse(&self.artist_page(http, id).await?, id);
-        if !overview.page.albums.is_empty() {
-            apply_details(&mut overview.page.top_songs, songs);
-        }
-        let overview = Arc::new(overview);
+        let overview = Arc::new(Overview::parse(&self.artist_page(http, id).await?, id));
         self.remember_overview(&overview, generation);
         Ok(overview)
     }
@@ -1054,8 +1057,8 @@ impl InnerTube {
     }
 
     /// The matching channels and their artists, with the first pages that identified them.
-    async fn linked_channels<H: Http + Sync>(&self, http: &H, alike: &[&Artist], profiles: &std::collections::HashSet<String>, songs: &[Song]) -> (Vec<(Artist, Artist)>, Vec<Arc<Overview>>) {
-        let answers = join_all(alike.iter().map(|a| self.lookup_artist(http, &a.id, songs)).collect()).await;
+    async fn linked_channels<H: Http + Sync>(&self, http: &H, alike: &[&Artist], profiles: &std::collections::HashSet<String>) -> (Vec<(Artist, Artist)>, Vec<Arc<Overview>>) {
+        let answers = join_all(alike.iter().map(|a| self.lookup_artist(http, &a.id)).collect()).await;
         let pages: Vec<_> = answers.into_iter().flatten().collect();
         let mut linked = Vec::new();
         let channels = || pages.iter().filter(|p| profiles.contains(&p.page.artist.id));
@@ -1121,7 +1124,7 @@ impl InnerTube {
             Some(found) => found,
             None => self.artists_named(http, &artist.name, channels).await?,
         };
-        let alike = link::named_alike(artist, &found).map(|a| self.lookup_artist(http, &a.id, &[]));
+        let alike = link::named_alike(artist, &found).map(|a| self.lookup_artist(http, &a.id));
         let answers = join_all(alike.collect()).await;
         // An unanswered namesake could make the match ambiguous.
         Ok(answers.into_iter().collect::<std::result::Result<Vec<_>, _>>().unwrap_or_default())
@@ -2527,26 +2530,37 @@ pub(crate) mod tests {
 
     #[test]
     fn opening_the_artist_finishes_the_pages_that_matched_in_search() {
-        let api = InnerTube::default();
-        let (artist, channel) = maphra(MAPHRA_VIDEO);
-        let artist = artist.replace("khnokW3Mw24", "DIEI2YLYg6o").replace("Rgrt_8mXrK8", "BT0uWJEvOwc").replace("wU26xVT_vBU", "ZvD-QlkAWFc");
-        let fake = Fake::answering(&[(200, &fixture("search_typo_all")), (200, &fixture("search_typo_songs")), (200, "{}"), (200, &fixture("search_typo_artists")), (200, &artist), (200, &channel), (200, &fixture("queue"))]);
-        let found = ready(api.search(&fake, "Mahpra")).unwrap();
-        let id = "UCDRpiXyw9PHsm_YS0wOqRcQ";
-        assert_eq!(found.artists[0].id, id, "the verified artist of the top song beats unrelated suggestions");
-        let later = Fake::answering(&[(200, "{}"), (200, "{}"), (200, "{}"), (200, &fixture("queue"))]);
-        let (page, videos) = ready(api.artist_with_channel(&later, id)).unwrap();
-        assert_eq!(later.asked().iter().filter(|r| r.url.contains("/get_queue")).count(), 1, "only channel videos need lengths");
-        assert_eq!(page.top_songs[0].duration, 276);
-        let videos = videos.unwrap();
-        assert_eq!(page.artist.name, "Maphra");
-        assert!(videos.top_songs.iter().any(|s| s.title == MAPHRA_VIDEO && s.artists[0].id == id));
-        assert_eq!(ready(api.artist_of(&later, &videos)).unwrap().unwrap().id, id);
-        let requests = later.asked();
-        assert!(requests.iter().all(|r| !r.url.contains("/search") && !(body(r)["browseId"] == id || (body(r)["browseId"] == videos.artist.id && body(r)["params"].is_null()))));
-        assert!(requests.iter().any(|r| body(r)["browseId"].as_str().is_some_and(|s| s.starts_with("MPAD"))));
-        api.set_channel(Some("different".into()));
-        assert!(ready(api.artist(&Fake::with(vec![]), id)).is_err());
+        for preview in [false, true] {
+            let api = InnerTube::default();
+            let (artist, channel) = maphra(MAPHRA_VIDEO);
+            let artist = artist.replace("khnokW3Mw24", "DIEI2YLYg6o").replace("Rgrt_8mXrK8", "BT0uWJEvOwc").replace("wU26xVT_vBU", "ZvD-QlkAWFc");
+            let id = "UCDRpiXyw9PHsm_YS0wOqRcQ";
+            if preview {
+                ready(api.artist_summary(&Fake::answering(&[(200, &artist), (200, "{}")]), id)).unwrap();
+            }
+            let (all, songs, artists, queue) = (fixture("search_typo_all"), fixture("search_typo_songs"), fixture("search_typo_artists"), fixture("queue"));
+            let mut replies = vec![(200, all.as_str()), (200, &songs), (200, "{}"), (200, &artists)];
+            if !preview {
+                replies.push((200, &artist));
+            }
+            replies.extend([(200, channel.as_str()), (200, queue.as_str())]);
+            let fake = Fake::answering(&replies);
+            let found = ready(api.search(&fake, "Mahpra")).unwrap();
+            assert_eq!(found.artists[0].id, id, "the verified artist of the top song beats unrelated suggestions");
+            let later = Fake::answering(&[(200, "{}"), (200, "{}"), (200, "{}"), (200, &fixture("queue"))]);
+            let (page, videos) = ready(api.artist_with_channel(&later, id)).unwrap();
+            assert_eq!(later.asked().iter().filter(|r| r.url.contains("/get_queue")).count(), 1, "only channel videos need lengths");
+            assert_eq!(page.top_songs[0].duration, 276);
+            let videos = videos.unwrap();
+            assert_eq!(page.artist.name, "Maphra");
+            assert!(videos.top_songs.iter().any(|s| s.title == MAPHRA_VIDEO && s.artists[0].id == id));
+            assert_eq!(ready(api.artist_of(&later, &videos)).unwrap().unwrap().id, id);
+            let requests = later.asked();
+            assert!(requests.iter().all(|r| !r.url.contains("/search") && !(body(r)["browseId"] == id || (body(r)["browseId"] == videos.artist.id && body(r)["params"].is_null()))));
+            assert!(requests.iter().any(|r| body(r)["browseId"].as_str().is_some_and(|s| s.starts_with("MPAD"))));
+            api.set_channel(Some("different".into()));
+            assert!(ready(api.artist(&Fake::with(vec![]), id)).is_err());
+        }
     }
 
     #[test]
@@ -2578,7 +2592,7 @@ pub(crate) mod tests {
     fn liking_a_song_invalidates_its_artists_old_page() {
         let api = signed_in();
         let http = Fake::answering(&[(200, &fixture("artist")), (200, "{}")]);
-        let page = ready(api.lookup_artist(&http, "UCartist", &[])).unwrap();
+        let page = ready(api.lookup_artist(&http, "UCartist")).unwrap();
         ready(api.like(&http, &page.page.top_songs[0].video_id, true)).unwrap();
         assert!(ready(api.artist(&http, "UCartist")).is_err(), "the next visit must ask for current likes");
     }
@@ -2640,7 +2654,7 @@ pub(crate) mod tests {
         let fake = Fake::answering(&[(200, &artist.to_string()), (200, &grid.to_string()), (200, &fixture("queue"))]);
         let api = InnerTube::default();
         ready(api.artist_summary(&fake, id)).unwrap();
-        let checked = ready(api.lookup_artist(&fake, id, &[])).unwrap();
+        let checked = ready(api.lookup_artist(&fake, id)).unwrap();
         assert!(!checked.page.albums.iter().any(|a| a.id == "MPREextra"), "a preview must leave search the same evidence for namesakes");
         let (page, channel) = ready(api.artist_with_channel(&fake, id)).unwrap();
         assert!(channel.is_none());
