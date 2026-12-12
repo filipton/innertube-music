@@ -1475,13 +1475,23 @@ impl InnerTube {
         self.search_request(http, "music/get_search_suggestions", json!({ "input": typed }), SUGGESTION_FIELDS).await
     }
 
+    /// Playable songs with artwork and credits in the requested order, skipping missing videos.
+    pub async fn songs<H: Http + Sync>(&self, http: &H, videos: &[&str]) -> Result<Vec<Song>, H::Error> {
+        if videos.is_empty() {
+            return Ok(Vec::new());
+        }
+        let answer = self.call(&WEB_REMIX, http, "music/get_queue", json!({ "videoIds": videos })).await?;
+        let songs = parse::preview_queue(&answer);
+        let by_id: std::collections::HashMap<_, _> = songs.iter().filter(|s| s.duration > 0 || s.live).map(|s| (s.video_id.as_str(), s)).collect();
+        Ok(videos.iter().filter_map(|id| by_id.get(id).copied().cloned()).collect())
+    }
+
     /// One song with its artwork and credits. The radio queue can still carry a
     /// song when the single-item queue omits it.
     pub async fn song<H: Http + Sync>(&self, http: &H, video: &str) -> Result<Option<Song>, H::Error> {
-        let reply = self.call(&WEB_REMIX, http, "music/get_queue", json!({ "videoIds": [video] })).await;
-        match reply {
-            Ok(answer) => {
-                if let Some(song) = parse::preview_queue(&answer).into_iter().find(|s| s.video_id == video && (s.duration > 0 || s.live)) {
+        match self.songs(http, &[video]).await {
+            Ok(mut songs) => {
+                if let Some(song) = songs.pop() {
                     return Ok(Some(song));
                 }
             }
@@ -2233,6 +2243,16 @@ pub(crate) mod tests {
         assert_eq!(ready(InnerTube::default().song(&other, "djV11Xbc914")).unwrap().unwrap().title, "Take On Me");
         let down = Fake::answering(&[(503, "{}")]);
         assert_eq!(ready(InnerTube::default().song(&down, "asked")), Err(Error::Status(503)));
+    }
+
+    #[test]
+    fn song_list_keeps_order_and_skips_missing_videos() {
+        let fake = Fake::with(vec![ok("queue")]);
+        let ids = ["5F28ye50-Kc", "missing", "hHZ4ej144rc"];
+        let songs = ready(InnerTube::default().songs(&fake, &ids)).unwrap();
+        assert_eq!(songs.iter().map(|s| s.video_id.as_str()).collect::<Vec<_>>(), ["5F28ye50-Kc", "hHZ4ej144rc"]);
+        assert_eq!(fake.asked().len(), 1);
+        assert_eq!(body(&fake.asked()[0])["videoIds"], json!(ids));
     }
 
     #[test]
