@@ -1097,20 +1097,57 @@ fn words(text: &Value) -> Option<String> {
     Some(w).filter(|w| !w.is_empty())
 }
 
+fn account_items(v: &Value) -> impl Iterator<Item = &Value> {
+    let contents = v.pointer("/actions/0/updateChannelSwitcherPageAction/page/channelSwitcherPageRenderer/contents").and_then(Value::as_array);
+    contents.into_iter().flatten().filter_map(|c| c.get("accountItemRenderer"))
+}
+
+fn page_id(item: &Value) -> Option<&str> {
+    let tokens = item.pointer("/serviceEndpoint/selectActiveIdentityEndpoint/supportedTokens")?.as_array()?;
+    tokens.iter().find_map(|t| str_at(t, "/pageIdToken/pageId"))
+}
+
 /// The account's channels, from its channel switcher (`account/accounts_list`).
 pub(crate) fn channels(v: &Value) -> Vec<Channel> {
-    let contents = v.pointer("/actions/0/updateChannelSwitcherPageAction/page/channelSwitcherPageRenderer/contents").and_then(Value::as_array);
-    contents.into_iter().flatten().filter_map(|c| c.get("accountItemRenderer")).filter_map(|item| {
-        let tokens = item.pointer("/serviceEndpoint/selectActiveIdentityEndpoint/supportedTokens").and_then(Value::as_array);
-        let page_id = tokens.into_iter().flatten().find_map(|t| str_at(t, "/pageIdToken/pageId")).map(str::to_string);
+    account_items(v).filter_map(|item| {
         Some(Channel {
             name: words(item.get("accountName")?)?,
             handle: item.get("channelHandle").and_then(words),
             thumbnail: item.get("accountPhoto").and_then(thumbnail),
             selected: item.get("isSelected").and_then(Value::as_bool).unwrap_or(false),
-            page_id,
+            page_id: page_id(item).map(str::to_owned),
         })
     }).collect()
+}
+
+/// The switcher marks the default identity as selected. Other channels need a page ID.
+#[cfg(feature = "premium")]
+#[derive(Default)]
+pub(crate) struct LiteChannels {
+    selected: bool,
+    pages: Vec<String>,
+}
+
+#[cfg(feature = "premium")]
+impl LiteChannels {
+    pub(crate) fn from_switcher(v: &Value) -> Self {
+        let mut lite = Self::default();
+        for item in account_items(v) {
+            // Another subscription may include Music Premium.
+            let Some([plan]) = item["unlimitedStatus"].as_array().map(Vec::as_slice) else { continue };
+            if words(plan).is_some_and(|s| s.trim().eq_ignore_ascii_case("Premium Lite")) {
+                lite.selected |= item["isSelected"] == true;
+                if let Some(id) = page_id(item) {
+                    lite.pages.push(id.to_owned());
+                }
+            }
+        }
+        lite
+    }
+
+    pub(crate) fn contains(&self, channel: Option<&str>) -> bool {
+        channel.map_or(self.selected, |id| self.pages.iter().any(|page| page == id))
+    }
 }
 
 /// The signed-in account's name, as its menu shows it.

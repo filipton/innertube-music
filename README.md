@@ -1,16 +1,13 @@
 # innertube-music
 
-YouTube Music over InnerTube, in Rust, without a JavaScript engine:
-
-- search, albums, artists, playlists, Home and related-track radio through the `WEB_REMIX` client (music.youtube.com);
-- audio streams through the visionOS client, whose URLs need no signature deciphering, n-transform or PO token.
+A Rust client for YouTube Music over InnerTube. Search, albums, artists, playlists, Home and radio
+use the `WEB_REMIX` client (music.youtube.com). Standard playback uses the visionOS client and needs
+no JavaScript. [Premium audio](#premium-audio) is optional.
 
 The crate does no I/O. It builds requests and parses answers into plain records (`Song`, `Album`,
 `Artist`, `Playlist`, `Stream`) that keep YouTube's own ids. You bring the HTTP client by implementing
-the `Http` trait, on any async runtime; its only dependency is `serde_json`. Some calls ask several
-requests side by side (a search asks four, an artist page its shelves of releases), so a blocking
-client behind ready futures sends them one after another: a search then takes as long as its four
-requests together, not as long as the slowest.
+the `Http` trait on any async runtime. Some calls send several requests in parallel.
+For example, a search sends four. A blocking client behind ready futures sends them one at a time.
 
 Use `artist_header` for a name and picture. It takes one request, even for a channel with hundreds of
 videos. Use `artist` for the full page. Use `artist_with_channel` to look for the artist's channel
@@ -33,13 +30,12 @@ the album recording. If the credits omit the recording, the client checks the al
 
 YouTube Music can keep one person on two pages: an artist's, with the releases, and a channel of the
 same name, with the videos. A channel counts as the artist's own only when one of its videos is titled
-with one of the artist's releases (`link`). A search lists the artist alone; `channel_of` gives an
+with one of the artist's releases (`link`). A search lists the artist alone. `channel_of` gives an
 artist's own channel with its videos credited to the artist, and `artist_of` goes the other way. A
 channel's page lists all its videos: YouTube Music's newest 180, then youtube.com's older ones.
 
-A playlist comes a hundred songs per request, one page after another. `playlist_in_parts` hands over the
-playlist as far as it came before each next page is asked, so a long playlist can be shown at once and
-grow as its pages come.
+YouTube Music returns up to 100 songs per playlist page. Use `playlist_in_parts` to show the songs
+as each page arrives.
 
 ```rust
 use innertube_music::{Http, InnerTube, Request, Response};
@@ -66,62 +62,91 @@ async fn play(yt: &InnerTube) -> Result<String, innertube_music::Error<String>> 
 }
 ```
 
-One `InnerTube` value per session: it learns YouTube's visitor id from the first answer and sends it
-with every later request (music videos refuse to play without one). Keep `take_new_visitor()` and give
-it back with `set_visitor` in the next session: a new visitor is served a different Home.
+Use one `InnerTube` value per session. It learns the visitor ID from the first response and sends it
+with later requests. Music videos need that ID. Save the ID from `take_new_visitor()` and restore it
+with `set_visitor` next session to keep the same Home recommendations.
 
 Use `InnerTube::song` for a single track's metadata. It requests one video and falls back to the
 radio queue if the song is missing. Use `InnerTube::radio` for the whole queue. Both return metadata.
 Call `player` for a track only when the user asks to play or download it.
 
-`Stream::format` is the pick (Opus 160 kbps where there is one); `Stream::formats` lists every plain
-audio format of the video, for a player that cannot play Opus in WebM (AAC in MP4 is itag 140).
+The standard player prefers Opus 160 kbps in WebM. `Stream::format` holds the selected format.
+If your player needs AAC in MP4, look for itag 140 in `Stream::formats`.
 
-Stream URLs are bound to the requesting IP address and expire after `Stream::expires_in`. Ask for at
-most `PART` (10 MiB) per request, with a `Range` header that has an end: YouTube sends a longer range, or
-one without an end, at about the speed it plays. A requester that must ask for the whole file at once can
-put the range in the URL (`&range=0-{length - 1}`), which comes at full speed up to about 50 MB.
+Stream URLs work only from the requesting IP address and expire after `Stream::expires_in`.
+Use a `Range` header with an end and request at most `PART` (10 MiB) at a time.
+YouTube sends longer or open-ended ranges at about playback speed. For a single request, put
+`&range=0-{length - 1}` in the URL. This works at full speed up to about 50 MB.
+
+## Premium audio
+
+Enable the `premium` Cargo feature to try higher quality audio for a signed-in account.
+Create a resolver with `Premium::default()` and keep it for the session. Use
+`premium.player(&yt, &http, video_id).await` to resolve each song.
+
+YouTube Music decides which formats the account can play for each song. The resolver prefers Opus
+(itag 774), then AAC (141). If neither works, it calls the standard player. If the media server
+refuses a URL after resolution, pass the failed stream to
+`premium.fallback(&yt, &http, video_id, stream).await` for the next available format.
+The resolver waits for an Opus refusal before running JavaScript for an AAC backup.
+
+To add a listen to the account's history, call `yt.report_play(&http, video_id).await` after playback.
+The session keeps the reporting addresses for the two most recent songs until use or expiry.
+Resolving a URL alone never adds a listen.
+
+Signed-out listeners and Premium Lite channels go straight to visionOS. The resolver reads the plan
+from `yt.channels(&http).await`. If the session has no channel list yet, the resolver checks once
+before the first signed-in playback. Listing channels again refreshes the plan, including after an upgrade.
+
+For other plans, including unknown ones, the resolver asks YouTube Music about each song.
+If Music offers only standard audio, the extra request costs one round trip. QuickJS stays idle.
+
+The first URL that needs JavaScript triggers a player download. QuickJS runs only during URL resolution.
+Later songs reuse the same functions without checking the player version. To keep them across restarts,
+save the timestamp and source from `cached_player()` in a trusted local cache. Restore them with
+`Premium::from_cache(timestamp, source)`. Delete the entry when `cached_player()` returns `None`.
+
+A broken script or a refusal of the last Premium URL clears the cache and pauses Premium requests
+for 15 minutes. A rate limit on the Music player pauses those requests for the same time and preserves
+the cache. Playback uses visionOS during the pause.
 
 ## Signing in
 
 `InnerTube::set_cookies` signs a session in with a browser session's cookies (`auth::Cookies::parse`
 reads a `Cookie` header or a cookies.txt). Signed-in requests to music.youtube.com carry them with a
-`SAPISIDHASH` authorization; the stream client never does. Then `home` is the account's own,
-and `library_playlists`, `library_albums`, `library_artists`, `library_songs`, `liked_songs` and `like`
-work, and so do the account's playlists: `create_playlist`, `add_to_playlist`, `remove_from_playlist`
-(a song read from that playlist names its place in it), `rename_playlist` and `delete_playlist`.
+`SAPISIDHASH` authorization. The visionOS client always plays signed out.
 
-A Google account can have more than one channel, each with its own library. `channels` lists them
-(youtube.com's channel switcher), and `set_channel` with one's `page_id` serves the session's
-music.youtube.com requests as that channel; `None`, or the account's own channel (which has no page id),
-serves its own.
+After sign-in, `home` returns the account's feed. You can use `library_playlists`, `library_albums`,
+`library_artists`, `library_songs`, `liked_songs` and `like`. To edit playlists, use `create_playlist`,
+`add_to_playlist`, `remove_from_playlist`, `rename_playlist` and `delete_playlist`. A song read from a
+playlist names its place in it.
 
-Google rotates such a session's cookies, and stops honoring one nobody rotates. To stay signed in:
+Each channel on a Google account has its own library. Use `channels` to list them.
+Pass the channel's `page_id` to `set_channel` to use that library. Pass `None` for the account's own channel.
 
-- call `rotate` before a call when `auth::rotation_due(last_rotated, now)` (every
-  `auth::ROTATE_EVERY`, 10 minutes, while in use);
-- after every call, store `take_changed()` when it returns new cookies (they come in rotations' and
-  answers' `Set-Cookie`, so your `Http` should fill `Response::set_cookies`);
-- treat only `Error::SignedOut` as the end of the session. A refused answer is retried once after a
-  rotation inside the crate. Refused again after a rotation Google accepted, the call is `SignedOut`,
-  and `cookies()` still holds the rotated cookies, to keep for a later look. When the cookies could not
-  be rotated (too soon, or an error status) it is `Error::Refused` and the session stands; network errors
-  leave it as it was too.
+Google rotates cookies during a session. To stay signed in, keep the session up to date.
 
-The cookies should come from a private window that is closed right after: a browser that keeps the
-session open keeps rotating it, and its copy and yours undo each other. An app can sign in in a web
-view of its own instead: open `auth::SIGN_IN_PAGE`, read the view's cookies for each page it shows
-until `auth::signed_in_at(address, cookies)`, take them, and clear the view's cookies and storage.
+- Before each call, run `rotate` if `auth::rotation_due(last_rotated, now)` returns true.
+  The interval is `auth::ROTATE_EVERY` (10 minutes) while in use.
+- Fill `Response::set_cookies` from the response's `Set-Cookie` headers. After every call, save
+  any cookies that `take_changed()` returns.
+- Only `Error::SignedOut` ends the session. The crate retries a refused account request once after a successful
+  rotation. If YouTube refuses it again, `cookies()` still holds the rotated cookies.
+  A failed or early rotation can return `Error::Refused`. That error and network errors leave the session intact.
+
+Close the private browser window after sign-in. An open browser can rotate the same cookies and invalidate
+the app's copy. In an app web view, open `auth::SIGN_IN_PAGE` and check `auth::signed_in_at(address, cookies)`
+on each page. When it returns true, save the cookies and clear the web view's cookies and storage.
 
 ## Status
 
-Best effort. This is not an official API; YouTube changes either client without notice, and unofficial
-clients are against YouTube's terms of service. Age-restricted videos do not play through visionOS, signed in or not: it refuses signed-in requests,
-and the clients that take them serve ciphered URLs that only YouTube's JavaScript can open.
+YouTube can change these unofficial clients at any time. Unofficial clients are against YouTube's
+terms of service. The visionOS client cannot play age-restricted videos.
 
 ## Tests
 
-`cargo test`. The fixtures in `tests/fixtures` are trimmed real answers, with tracking, session data,
+Run `cargo test` for the default build and `cargo test --features premium` to include Premium playback.
+The fixtures in `tests/fixtures` are trimmed real answers, with tracking, session data,
 visitor ids and addresses removed or replaced. The `fixtures` feature exposes their folder as
 `innertube_music::FIXTURES`, for a dependent's own tests.
 

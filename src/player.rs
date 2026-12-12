@@ -1,4 +1,4 @@
-//! The visionOS player answer: which audio to play, at which URL, for how long.
+//! A player answer: which audio to play, at which URL, for how long.
 
 use std::time::Duration;
 
@@ -17,6 +17,20 @@ pub struct Format {
 }
 
 impl Format {
+    pub(crate) fn audio(f: &Value, url: impl Into<String>) -> Option<Self> {
+        let mime = f.get("mimeType")?.as_str()?;
+        if !mime.starts_with("audio/") {
+            return None;
+        }
+        Some(Self {
+            itag: f.get("itag")?.as_u64()?.try_into().ok()?,
+            url: url.into(),
+            mime: mime.to_owned(),
+            bit_rate: f.get("bitrate").and_then(Value::as_u64).unwrap_or(0) as u32,
+            length: f.get("contentLength").and_then(Value::as_str).and_then(|l| l.parse().ok()),
+        })
+    }
+
     fn opus(&self) -> bool {
         self.mime.starts_with("audio/webm") && self.mime.contains("opus")
     }
@@ -70,27 +84,18 @@ pub(crate) fn stream(v: &Value) -> Result<Stream, NoStream> {
         let reason = v.pointer("/playabilityStatus/reason").and_then(Value::as_str).unwrap_or(status);
         return Err(NoStream::Refused(reason.to_string()));
     }
-    let formats: Vec<Format> = v
-        .pointer("/streamingData/adaptiveFormats")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|f| {
-            let mime = f.get("mimeType")?.as_str()?;
-            Some(Format {
-                itag: f.get("itag")?.as_u64()? as u32,
-                // A format without a plain URL is ciphered (another client's answer): not playable here.
-                url: f.get("url")?.as_str()?.to_string(),
-                mime: mime.to_string(),
-                bit_rate: f.get("bitrate").and_then(Value::as_u64).unwrap_or(0) as u32,
-                length: f.get("contentLength").and_then(Value::as_str).and_then(|l| l.parse().ok()),
-            })
-        })
-        .filter(|f| f.mime.starts_with("audio/"))
-        .collect();
+    let formats: Vec<Format> =
+        v.pointer("/streamingData/adaptiveFormats").and_then(Value::as_array).into_iter().flatten().filter_map(|f| Format::audio(f, f.get("url")?.as_str()?)).collect();
     let format = pick(&formats).cloned().ok_or(NoStream::NoAudio)?;
-    let expires_in = v.pointer("/streamingData/expiresInSeconds").and_then(Value::as_str).and_then(|s| s.parse().ok()).map_or(USUAL_EXPIRY, Duration::from_secs);
-    Ok(Stream { format, formats, expires_in })
+    Ok(Stream { format, formats, expires_in: expires_in(v) })
+}
+
+pub(crate) fn playback_address(v: &Value) -> Option<&str> {
+    v.pointer("/playbackTracking/videostatsPlaybackUrl/baseUrl")?.as_str()
+}
+
+pub(crate) fn expires_in(v: &Value) -> Duration {
+    v.pointer("/streamingData/expiresInSeconds").and_then(Value::as_str).and_then(|s| s.parse().ok()).map_or(USUAL_EXPIRY, Duration::from_secs)
 }
 
 #[cfg(test)]
