@@ -29,19 +29,19 @@ pub fn is_channel_of(artist: &ArtistPage, channel: &ArtistPage) -> bool {
 
 /// Check whole groups within the four-page budget. Dropping half a group could
 /// make an ambiguous match look unique.
-pub(crate) fn candidates<'a>(listed: &'a [Artist], profiles: &std::collections::HashSet<String>, query: &str, tracks: Option<&[Song]>) -> Vec<&'a Artist> {
-    let mut channels: Vec<_> = listed.iter().filter(|a| profiles.contains(&a.id)).filter(|a| {
+pub(crate) fn candidates<'a>(listed: impl Iterator<Item = &'a Artist> + Clone, profiles: &std::collections::HashSet<String>, query: &str, tracks: Option<&[Song]>) -> Vec<Artist> {
+    let mut channels: Vec<_> = listed.clone().filter(|a| profiles.contains(&a.id)).filter(|a| {
         tracks.is_none_or(|songs| songs.iter().flat_map(|s| &s.artists).any(|credit| credit.id == a.id))
     }).collect();
     channels.sort_by_cached_key(|a| !crate::close(query, &a.name));
     let mut group = Vec::new();
     while let Some(&channel) = channels.first() {
         let same = |a: &&Artist| same_name(&a.name, &channel.name);
-        let owners = listed.iter().filter(|a| !profiles.contains(&a.id)).filter(same);
+        let owners = listed.clone().filter(|a| !profiles.contains(&a.id)).filter(same);
         let count = owners.clone().count();
         if count > 0 && group.len() + count + channels.iter().copied().filter(same).count() <= 4 {
-            group.extend(owners);
-            group.extend(channels.iter().copied().filter(same));
+            group.extend(owners.cloned());
+            group.extend(channels.iter().copied().filter(same).cloned());
         }
         channels.retain(|a| a.id != channel.id && !same(a));
     }
@@ -213,7 +213,7 @@ mod tests {
             artists.push(page(name, name, &[], &[]).artist);
         }
         artists.push(page("another", "Other", &[], &[]).artist);
-        let picked = candidates(&artists, &profiles, "Mahpra", None);
+        let picked = candidates(artists.iter(), &profiles, "Mahpra", None);
         assert_eq!(picked.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["Maphra", "Maphra-channel"]);
     }
 
