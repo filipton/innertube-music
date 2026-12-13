@@ -190,6 +190,12 @@ const QUEUE_FIELDS: &str = reply!(
     "playlistPanelVideoWrapperRenderer(primaryRenderer(playlistPanelVideoRenderer(videoId,title,lengthText,longBylineText,shortBylineText,badges)))))"
 );
 const VIDEO_FIELDS: &str = reply!("onResponseReceivedActions(reloadContinuationItemsCommand(", video_items!(), "),appendContinuationItemsAction(", video_items!(), "))");
+const ALBUM_TARGET: &str = reply!(
+    "contents(twoColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(musicResponsiveHeaderRenderer(buttons)))))),",
+    "secondaryContents(sectionListRenderer(contents(musicShelfRenderer(contents(musicResponsiveListItemRenderer(",
+    "flexColumns(musicResponsiveListItemFlexColumnRenderer(text(runs(navigationEndpoint(watchEndpoint(playlistId))))))))))))))"
+);
+const SUBSCRIPTION: &str = reply!("header(musicImmersiveHeaderRenderer(subscriptionButton),musicVisualHeaderRenderer(subscriptionButton))");
 const RECORD_FIELDS: &str = reply!(
     "contents(twoColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(musicResponsiveHeaderRenderer,musicEditablePlaylistDetailHeaderRenderer))))),",
     "secondaryContents(sectionListRenderer(contents(musicShelfRenderer(contents(",
@@ -218,7 +224,8 @@ const RELEASE_FIELDS: &str = reply!(
 );
 const ARTIST_PAGE_FIELDS: &str = reply!(
     "microformat(microformatDataRenderer(urlCanonical)),header(musicImmersiveHeaderRenderer(title,thumbnail,",
-    "subscriptionButton(subscribeButtonRenderer(channelId))),musicVisualHeaderRenderer(title,thumbnail,foregroundThumbnail)),contents(singleColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(",
+    "subscriptionButton(subscribeButtonRenderer(channelId,subscribed))),musicVisualHeaderRenderer(title,thumbnail,foregroundThumbnail,",
+    "subscriptionButton(subscribeButtonRenderer(channelId,subscribed)))),contents(singleColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(",
     "musicShelfRenderer(contents(", rows!(), ")),musicCarouselShelfRenderer(header(musicCarouselShelfBasicHeaderRenderer(",
     "moreContentButton(buttonRenderer(navigationEndpoint(browseEndpoint(browseId,params)))))),contents(musicTwoRowItemRenderer(",
     "title(runs(text)),subtitle(runs(text,navigationEndpoint(browseEndpoint(browseId,browseEndpointContextSupportedConfigs(browseEndpointContextMusicConfig(pageType)))))),",
@@ -1607,13 +1614,46 @@ impl InnerTube {
         Ok(self.playlist(http, "VLLM").await?.songs)
     }
 
+    /// Liked songs, saved albums and subscribed artists, fetched concurrently.
+    pub async fn favorites<H: Http + Sync>(&self, http: &H) -> Result<SearchResults, H::Error> {
+        let (songs, (albums, artists)) = both(self.liked_songs(http), both(self.library_albums(http), self.library_artists(http))).await;
+        Ok(SearchResults { songs: songs?, albums: albums?, artists: artists?, playlists: Vec::new() })
+    }
+
     /// Likes `video` (`on`) or takes the like back.
     pub async fn like<H: Http + Sync>(&self, http: &H, video: &str, on: bool) -> Result<(), H::Error> {
-        if self.cookies().is_none() {
-            return Err(Error::SignedOut);
-        }
+        self.account()?;
+        self.rate(http, json!({ "videoId": video }), on).await
+    }
+
+    /// Save or remove a release using its album playlist.
+    pub async fn save_album<H: Http + Sync>(&self, http: &H, id: &str, on: bool) -> Result<(), H::Error> {
+        self.account()?;
+        let page = self.masked(WEB_REMIX, http, "browse", json!({ "browseId": id }), ALBUM_TARGET).await?;
+        let list = parse::saved_playlist(&page).ok_or_else(|| Error::Parse("missing album playlist".into()))?;
+        self.rate(http, json!({ "playlistId": list }), on).await
+    }
+
+    async fn rate<H: Http + Sync>(&self, http: &H, target: Value, on: bool) -> Result<(), H::Error> {
         let endpoint = if on { "like/like" } else { "like/removelike" };
-        self.call(&WEB_REMIX, http, endpoint, json!({ "target": { "videoId": video } })).await?;
+        self.change_favorite(http, endpoint, json!({ "target": target })).await
+    }
+
+    /// The subscription button can point to a different channel than the artist's topic page.
+    pub async fn subscribe<H: Http + Sync>(&self, http: &H, id: &str, on: bool) -> Result<(), H::Error> {
+        self.account()?;
+        let page = self.masked(WEB_REMIX, http, "browse", json!({ "browseId": id }), SUBSCRIPTION).await?;
+        let channel = parse::subscription(&page).and_then(|b| b["channelId"].as_str()).filter(|c| c.starts_with("UC"))
+            .ok_or_else(|| Error::Parse("missing artist subscription channel".into()))?;
+        let endpoint = if on { "subscription/subscribe" } else { "subscription/unsubscribe" };
+        self.change_favorite(http, endpoint, json!({ "channelIds": [channel] })).await
+    }
+
+    async fn change_favorite<H: Http + Sync>(&self, http: &H, endpoint: &str, fields: Value) -> Result<(), H::Error> {
+        let answer = self.call(&WEB_REMIX, http, endpoint, fields).await?;
+        if let Some(status) = answer["status"].as_str().filter(|s| *s != "STATUS_SUCCEEDED") {
+            return Err(Error::Unchanged(status.into()));
+        }
         lock(&self.lookups).clear();
         Ok(())
     }
@@ -3154,6 +3194,33 @@ pub(crate) mod tests {
         let asked = fake.asked();
         assert!(asked[0].url.contains("/like/like?") && asked[1].url.contains("/like/removelike?"));
         assert_eq!(body(&asked[0])["target"]["videoId"], "v1");
+    }
+
+    #[test]
+    fn favorites_use_the_subscription_channel_and_album_playlist() {
+        let yt = signed_in();
+        let fake = Fake::answering(&[(200, &fixture("artist_channel")), (200, "{}"), (200, &fixture("album_videos")), (200, "{}")]);
+        ready(yt.subscribe(&fake, "UCtopic", true)).unwrap();
+        ready(yt.save_album(&fake, "MPREb_x", false)).unwrap();
+        let asked = fake.asked();
+        assert_eq!(body(&asked[0])["browseId"], "UCtopic");
+        assert_eq!(body(&asked[1])["channelIds"], json!(["UCRv7T0DoP6Ndf469wcGiQNg"]));
+        assert_eq!(body(&asked[2])["browseId"], "MPREb_x");
+        assert_eq!(body(&asked[3])["target"], json!({"playlistId":"OLAK5uy_nhFIdRwVkLNZsTznJAAKp7f7hEM-alxlo"}));
+        assert!(asked.iter().all(|r| r.header("Cookie").is_some()));
+    }
+
+    #[test]
+    fn favorite_writes_require_an_account_and_a_target() {
+        let fake = Fake::answering(&[(200, "{}"), (200, &fixture("artist_channel")), (200, r#"{"status":"STATUS_FAILED"}"#)]);
+        let yt = InnerTube::default();
+        assert!(matches!(ready(yt.subscribe(&fake, "UCtopic", true)), Err(Error::SignedOut)));
+        assert!(matches!(ready(yt.save_album(&fake, "MPREb_x", true)), Err(Error::SignedOut)));
+        assert!(fake.asked().is_empty());
+        let yt = signed_in();
+        assert!(matches!(ready(yt.subscribe(&fake, "UCtopic", true)), Err(Error::Parse(_))));
+        assert!(matches!(ready(yt.subscribe(&fake, "UCtopic", false)), Err(Error::Unchanged(_))));
+        assert_eq!(fake.asked().len(), 3);
     }
 
     /// A playlist's changes name it without its `VL`: made private with its songs, added to (a song

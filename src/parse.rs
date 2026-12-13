@@ -151,6 +151,8 @@ impl SearchResults {
 /// thumbnail and artist.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AlbumPage {
+    /// Whether the account saved the album.
+    pub saved: bool,
     pub album: Album,
     pub songs: Vec<Song>,
 }
@@ -159,6 +161,8 @@ pub struct AlbumPage {
 /// artists and description.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArtistPage {
+    /// Whether the account subscribes to this channel.
+    pub subscribed: bool,
     pub artist: Artist,
     pub albums: Vec<Album>,
     pub top_songs: Vec<Song>,
@@ -665,7 +669,10 @@ pub(crate) fn album(v: &Value, id: &str) -> AlbumPage {
             s.artists = album.artists.clone();
         }
     }
-    AlbumPage { album, songs }
+    let saved = sections(header, "/buttons").filter_map(|b| b.get("toggleButtonRenderer"))
+        .find(|b| str_at(b, "/toggledIcon/iconType") == Some("BOOKMARK"))
+        .and_then(|b| b["isToggled"].as_bool()).unwrap_or_else(|| liked(header));
+    AlbumPage { album, songs, saved }
 }
 
 /// The playlist an album page's Play button plays (`OLAK5uy_...`): the album's songs as songs, where the
@@ -675,15 +682,30 @@ pub(crate) fn album_playlist(v: &Value) -> Option<&str> {
     buttons.iter().find_map(|b| b.pointer("/musicPlayButtonRenderer/playNavigationEndpoint/watchPlaylistEndpoint/playlistId")).and_then(Value::as_str)
 }
 
+/// Some releases omit the Play button. Only accept an album playlist from the track list.
+pub(crate) fn saved_playlist(v: &Value) -> Option<&str> {
+    album_playlist(v).filter(|id| !id.is_empty()).or_else(|| {
+        sections(v, LISTS).flat_map(|s| sections(s, "/musicShelfRenderer/contents"))
+            .filter_map(|row| str_at(row, "/musicResponsiveListItemRenderer/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/watchEndpoint/playlistId"))
+            .find(|id| id.starts_with("OLAK5uy_"))
+    })
+}
+
 /// Where an artist page's shelves are.
 const ARTIST_SHELVES: &str = "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents";
+
+pub(crate) fn subscription(v: &Value) -> Option<&Value> {
+    let header = v.get("header")?;
+    header.get("musicImmersiveHeaderRenderer").or_else(|| header.get("musicVisualHeaderRenderer"))?
+        .pointer("/subscriptionButton/subscribeButtonRenderer")
+}
 
 /// A topic page with a different subscription channel and a canonical handle
 /// already points to its official YouTube channel.
 pub(crate) fn official_channel(v: &Value, id: &str) -> bool {
     str_at(v, "/microformat/microformatDataRenderer/urlCanonical")
         .is_some_and(|url| url.starts_with("https://music.youtube.com/@"))
-        && str_at(v, "/header/musicImmersiveHeaderRenderer/subscriptionButton/subscribeButtonRenderer/channelId")
+        && subscription(v).and_then(|b| str_at(b, "/channelId"))
             .is_some_and(|channel| channel.starts_with("UC") && channel != id)
 }
 
@@ -694,7 +716,8 @@ pub(crate) fn artist(v: &Value, id: &str) -> ArtistPage {
     let name = header.get("title").map(|t| joined(&runs(t))).unwrap_or_default();
     // A profile's header has its avatar in front of its banner (`thumbnail`), if it has a banner at all.
     let picture = header.get("foregroundThumbnail").or_else(|| header.get("thumbnail")).and_then(thumbnail);
-    let mut page = ArtistPage { artist: Artist { id: id.to_string(), name, thumbnail: picture }, ..Default::default() };
+    let subscribed = subscription(v).is_some_and(|b| b["subscribed"] == true);
+    let mut page = ArtistPage { subscribed, artist: Artist { id: id.to_string(), name, thumbnail: picture }, ..Default::default() };
     let mut videos: Vec<Song> = Vec::new();
     for s in sections(v, ARTIST_SHELVES) {
         if let Some(shelf) = s.get("musicShelfRenderer") {
@@ -1247,6 +1270,20 @@ mod tests {
         });
         let [Item::Song(s)] = &top_result(&card)[..] else { panic!() };
         assert_eq!((s.video_id.as_str(), s.title.as_str(), s.artist.as_str(), s.duration), ("v1", "late night set", "jazz house studio", 8708));
+    }
+
+    #[test]
+    fn detail_pages_read_the_accounts_bookmark_and_subscription() {
+        let mut release = json("album_videos");
+        let path = format!("{HEADERS}/0/musicResponsiveHeaderRenderer/buttons/0/toggleButtonRenderer/isToggled");
+        assert!(!album(&release, "MPREb_x").saved);
+        *release.pointer_mut(&path).unwrap() = Value::Bool(true);
+        assert!(album(&release, "MPREb_x").saved);
+
+        let mut channel = json("artist_channel");
+        assert!(!artist(&channel, "UCtopic").subscribed);
+        channel["header"]["musicVisualHeaderRenderer"]["subscriptionButton"]["subscribeButtonRenderer"]["subscribed"] = Value::Bool(true);
+        assert!(artist(&channel, "UCtopic").subscribed);
     }
 
     /// Album tracks carry no album, thumbnail or year of their own: they take the album's.

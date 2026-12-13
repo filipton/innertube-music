@@ -123,7 +123,9 @@ reads a `Cookie` header or a cookies.txt). Signed-in requests to music.youtube.c
 `SAPISIDHASH` authorization. The visionOS client always plays signed out.
 
 After sign-in, `home` returns the account's feed. You can use `library_playlists`, `library_albums`,
-`library_artists`, `library_songs`, `liked_songs` and `like`. To edit playlists, use `create_playlist`,
+`library_artists`, `library_songs` and `liked_songs`. Use `favorites` to fetch liked songs, saved albums
+and subscribed artists together. Pass a video ID to `like`, an album browse ID to `save_album` or an
+artist browse ID to `subscribe`. Pass `false` to undo the action. To edit playlists, use `create_playlist`,
 `add_to_playlist`, `remove_from_playlist`, `rename_playlist` and `delete_playlist`. A song read from a
 playlist names its place in it.
 
