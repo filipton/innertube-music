@@ -175,6 +175,9 @@ pub struct ArtistPage {
 pub struct PlaylistPage {
     pub playlist: Playlist,
     pub songs: Vec<Song>,
+    /// Whether the account saved the playlist to its library; None where its page offers no saving (the
+    /// account's own).
+    pub saved: Option<bool>,
 }
 
 /// One titled row of a feed (the home page's "Quick picks", "New releases", ...).
@@ -669,10 +672,15 @@ pub(crate) fn album(v: &Value, id: &str) -> AlbumPage {
             s.artists = album.artists.clone();
         }
     }
-    let saved = sections(header, "/buttons").filter_map(|b| b.get("toggleButtonRenderer"))
-        .find(|b| str_at(b, "/toggledIcon/iconType") == Some("BOOKMARK"))
-        .and_then(|b| b["isToggled"].as_bool()).unwrap_or_else(|| liked(header));
+    let saved = library_toggle(header).unwrap_or_else(|| liked(header));
     AlbumPage { album, songs, saved }
+}
+
+/// Whether a page's header shows its release or playlist saved to the library, where it has the button.
+fn library_toggle(header: &Value) -> Option<bool> {
+    sections(header, "/buttons").filter_map(|b| b.get("toggleButtonRenderer"))
+        .find(|b| str_at(b, "/toggledIcon/iconType") == Some("BOOKMARK"))
+        .and_then(|b| b["isToggled"].as_bool())
 }
 
 /// The playlist an album page's Play button plays (`OLAK5uy_...`): the album's songs as songs, where the
@@ -863,7 +871,8 @@ pub(crate) fn playlist(v: &Value, id: &str) -> (PlaylistPage, Option<String>) {
         thumbnail: header.get("thumbnail").and_then(thumbnail),
         own: sections(v, HEADERS).any(|s| s.get("musicEditablePlaylistDetailHeaderRenderer").is_some()),
     };
-    (PlaylistPage { playlist, songs }, more)
+    let saved = library_toggle(header);
+    (PlaylistPage { playlist, songs, saved }, more)
 }
 
 /// A playlist's rows after its first page (`browse` of a continuation): their songs, and the token of
@@ -1364,6 +1373,20 @@ mod tests {
         assert_eq!(p.songs[1].artist, "Daft Punk, Pharrell Williams & Nile Rodgers");
         assert_eq!(p.songs.len(), 3);
         assert_eq!((s.set_video_id.as_deref(), &p.songs[1].set_video_id), (Some("56B44F6D10557CC6"), &None), "its place, where the playlist names one");
+    }
+
+    /// Someone's playlist says whether the account saved it, by its header's library button; the
+    /// fixture's has none, as on the account's own.
+    #[test]
+    fn a_playlist_says_whether_it_is_saved() {
+        assert_eq!(playlist(&json("playlist"), "VLx").0.saved, None);
+        let mut v = json("playlist");
+        let header = "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer";
+        let button = |toggled| serde_json::json!([{ "toggleButtonRenderer": { "defaultIcon": { "iconType": "BOOKMARK_BORDER" }, "toggledIcon": { "iconType": "BOOKMARK" }, "isToggled": toggled } }]);
+        v.pointer_mut(header).unwrap()["buttons"] = button(true);
+        assert_eq!(playlist(&v, "VLx").0.saved, Some(true));
+        v.pointer_mut(header).unwrap()["buttons"] = button(false);
+        assert_eq!(playlist(&v, "VLx").0.saved, Some(false));
     }
 
     /// Someone's playlist counts its songs after its views, as tracks.

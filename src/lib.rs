@@ -1614,10 +1614,14 @@ impl InnerTube {
         Ok(self.playlist(http, "VLLM").await?.songs)
     }
 
-    /// Liked songs, saved albums and subscribed artists, fetched concurrently.
+    /// Liked songs, saved albums, subscribed artists and playlists saved from others, fetched concurrently.
+    /// A library card names who made a playlist only when it is someone else's.
     pub async fn favorites<H: Http + Sync>(&self, http: &H) -> Result<SearchResults, H::Error> {
-        let (songs, (albums, artists)) = both(self.liked_songs(http), both(self.library_albums(http), self.library_artists(http))).await;
-        Ok(SearchResults { songs: songs?, albums: albums?, artists: artists?, playlists: Vec::new() })
+        let (songs, (albums, (artists, playlists))) =
+            both(self.liked_songs(http), both(self.library_albums(http), both(self.library_artists(http), self.library_playlists(http)))).await;
+        // Others' playlists saved to the library; the songs, albums and artists still come without them.
+        let playlists = playlists.map(|v| v.into_iter().filter(|p| p.author.is_some()).collect()).unwrap_or_default();
+        Ok(SearchResults { songs: songs?, albums: albums?, artists: artists?, playlists })
     }
 
     /// Likes `video` (`on`) or takes the like back.
@@ -1634,9 +1638,22 @@ impl InnerTube {
         self.rate(http, json!({ "playlistId": list }), on).await
     }
 
+    /// Save someone's playlist (`VL...` or its playlist id) to the library, or remove it.
+    ///
+    /// Asked as youtube.com's Save does: YouTube Music's own `like` marks the playlist saved on its page
+    /// but leaves it out of the library's list of playlists, where youtube.com's lists it at once.
+    pub async fn save_playlist<H: Http + Sync>(&self, http: &H, id: &str, on: bool) -> Result<(), H::Error> {
+        self.account()?;
+        self.rate_as(&WEB, http, json!({ "playlistId": id.strip_prefix("VL").unwrap_or(id) }), on).await
+    }
+
     async fn rate<H: Http + Sync>(&self, http: &H, target: Value, on: bool) -> Result<(), H::Error> {
+        self.rate_as(&WEB_REMIX, http, target, on).await
+    }
+
+    async fn rate_as<H: Http + Sync>(&self, client: &Client<'_>, http: &H, target: Value, on: bool) -> Result<(), H::Error> {
         let endpoint = if on { "like/like" } else { "like/removelike" };
-        self.change_favorite(http, endpoint, json!({ "target": target })).await
+        self.change_favorite_as(client, http, endpoint, json!({ "target": target })).await
     }
 
     /// The subscription button can point to a different channel than the artist's topic page.
@@ -1650,7 +1667,11 @@ impl InnerTube {
     }
 
     async fn change_favorite<H: Http + Sync>(&self, http: &H, endpoint: &str, fields: Value) -> Result<(), H::Error> {
-        let answer = self.call(&WEB_REMIX, http, endpoint, fields).await?;
+        self.change_favorite_as(&WEB_REMIX, http, endpoint, fields).await
+    }
+
+    async fn change_favorite_as<H: Http + Sync>(&self, client: &Client<'_>, http: &H, endpoint: &str, fields: Value) -> Result<(), H::Error> {
+        let answer = self.call(client, http, endpoint, fields).await?;
         if let Some(status) = answer["status"].as_str().filter(|s| *s != "STATUS_SUCCEEDED") {
             return Err(Error::Unchanged(status.into()));
         }
@@ -3208,6 +3229,22 @@ pub(crate) mod tests {
         assert_eq!(body(&asked[2])["browseId"], "MPREb_x");
         assert_eq!(body(&asked[3])["target"], json!({"playlistId":"OLAK5uy_nhFIdRwVkLNZsTznJAAKp7f7hEM-alxlo"}));
         assert!(asked.iter().all(|r| r.header("Cookie").is_some()));
+    }
+
+    /// A playlist is saved by its playlist id, its page's `VL` taken off.
+    #[test]
+    fn a_playlist_is_saved_by_its_playlist_id() {
+        let yt = signed_in();
+        let fake = Fake::answering(&[(200, "{}"), (200, "{}")]);
+        ready(yt.save_playlist(&fake, "VLPLabc", true)).unwrap();
+        ready(yt.save_playlist(&fake, "PLabc", false)).unwrap();
+        let asked = fake.asked();
+        assert!(asked[0].url.contains("like/like"));
+        assert!(asked[0].url.contains("www.youtube.com"), "youtube.com's Save lists it in the library: {}", asked[0].url);
+        assert_eq!(body(&asked[0])["target"], json!({"playlistId":"PLabc"}));
+        assert!(asked[1].url.contains("like/removelike"));
+        assert_eq!(body(&asked[1])["target"], json!({"playlistId":"PLabc"}));
+        assert!(matches!(ready(InnerTube::default().save_playlist(&fake, "VLPLabc", true)), Err(Error::SignedOut)));
     }
 
     #[test]
