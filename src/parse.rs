@@ -947,6 +947,21 @@ fn carousel(shelf: &Value) -> Option<Shelf> {
     (!title.is_empty() && !items.is_empty()).then_some(Shelf { title, items })
 }
 
+/// Only Home browse endpoints can be replayed as a Home filter. A selected chip's
+/// endpoint can deselect it, so choices come from the unfiltered first page.
+pub(crate) fn home_filters(v: &Value) -> Vec<(String, String)> {
+    let chips = v.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/header/chipCloudRenderer/chips");
+    chips.and_then(Value::as_array).into_iter().flatten().filter_map(|item| {
+        let chip = item.get("chipCloudChipRenderer")?;
+        let endpoint = chip.pointer("/navigationEndpoint/browseEndpoint")?;
+        if endpoint.get("browseId")? != "FEmusic_home" || chip["isSelected"] == true {
+            return None;
+        }
+        let params = endpoint.get("params")?.as_str().filter(|s| !s.is_empty())?;
+        Some((params.to_owned(), words(chip.get("text")?)?))
+    }).collect()
+}
+
 /// A feed page (`browse` of `FEmusic_home`, or its continuation): its shelves, and the token of the
 /// page after it.
 pub(crate) fn feed(v: &Value) -> (Vec<Shelf>, Option<String>) {
@@ -1429,7 +1444,16 @@ mod tests {
     /// continuation of the page after.
     #[test]
     fn home_feed() {
-        let (shelves, next) = feed(&json("home"));
+        let mut home = json("home");
+        assert!(home_filters(&home).is_empty());
+        let chip = |name, selected| serde_json::json!({"chipCloudChipRenderer": {
+            "text": {"simpleText": name}, "isSelected": selected,
+            "navigationEndpoint": {"browseEndpoint": {"browseId": "FEmusic_home", "params": "abc%3D"}}
+        }});
+        home["contents"]["singleColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"]["header"] =
+            serde_json::json!({"chipCloudRenderer": {"chips": [chip("All", true), chip("Focus", false), {}]}});
+        assert_eq!(home_filters(&home), [("abc%3D".into(), "Focus".into())]);
+        let (shelves, next) = feed(&home);
         assert_eq!(next.as_deref(), Some("FIXTURE_CONTINUATION"));
         assert_eq!(shelves.iter().map(|s| (s.title.as_str(), s.items.len())).collect::<Vec<_>>(), [("Quick picks", 3), ("All hits", 2)]);
         let Item::Song(s) = &shelves[0].items[0] else { panic!() };

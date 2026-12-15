@@ -34,6 +34,9 @@ with one of the artist's releases (`link`). A search lists the artist alone. `ch
 artist's own channel with its videos credited to the artist, and `artist_of` goes the other way. A
 channel's page lists all its videos: YouTube Music's newest 180, then youtube.com's older ones.
 
+Use `home_feed(&http, None, None)` for Home shelves and the available `(params, label)` filters.
+Pass a filter's parameters unchanged as the last argument to request its recommendations.
+
 Use `home_in(&http, Some("JP"))` to request recommendations for Japan on every page of Home.
 YouTube Music can still include local picks. To use the same country for `home`, searches and search
 suggestions, create the client with `InnerTube::with_country("JP")`. With `InnerTube::default()`,
