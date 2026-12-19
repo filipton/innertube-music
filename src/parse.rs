@@ -137,6 +137,16 @@ pub struct SearchResults {
     pub albums: Vec<Album>,
     pub artists: Vec<Artist>,
     pub playlists: Vec<Playlist>,
+    /// Where the songs and albums go on: a filtered search reads one page of each.
+    pub more: SearchMore,
+}
+
+/// The tokens of a search's next page of songs and of albums, for [`crate::InnerTube::search_more`];
+/// none when YouTube has no more.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchMore {
+    pub songs: Option<String>,
+    pub albums: Option<String>,
 }
 
 impl SearchResults {
@@ -580,7 +590,9 @@ pub(crate) fn profile_ids(v: &Value) -> std::collections::HashSet<String> {
         }
     }
     let mut ids = std::collections::HashSet::new();
+    // A first page lists its rows under `contents`, a further one under `continuationContents`.
     visit(&v["contents"], &mut ids);
+    visit(&v["continuationContents"], &mut ids);
     ids
 }
 
@@ -597,6 +609,34 @@ pub(crate) fn search(v: &Value) -> SearchResults {
             s.get("itemSectionRenderer").into_iter().flat_map(|i| shelf_items(i, true)).collect()
         };
         for item in items {
+            match item {
+                Item::Song(s) => found.songs.push(s),
+                Item::Album(a) => found.albums.push(a),
+                Item::Artist(a) => found.artists.push(a),
+                Item::Playlist(p) => found.playlists.push(p),
+            }
+        }
+    }
+    found
+}
+
+/// The token of a filtered search's next page: its shelf's. None for an unfiltered search or at its end.
+pub(crate) fn search_next(v: &Value) -> Option<String> {
+    sections(v, "/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .find_map(|s| str_at(s, "/musicShelfRenderer/continuations/0/nextContinuationData/continuation"))
+        .map(str::to_string)
+}
+
+/// The token of the page after a further one ([`search_more`]); None at the end.
+pub(crate) fn search_more_next(v: &Value) -> Option<String> {
+    str_at(v, "/continuationContents/musicShelfContinuation/continuations/0/nextContinuationData/continuation").map(str::to_string)
+}
+
+/// A filtered search's further page ([`search_next`]): its shelf's rows, as [`search`] finds them.
+pub(crate) fn search_more(v: &Value) -> SearchResults {
+    let mut found = SearchResults::default();
+    if let Some(shelf) = v.pointer("/continuationContents/musicShelfContinuation") {
+        for item in shelf_items(shelf, false) {
             match item {
                 Item::Song(s) => found.songs.push(s),
                 Item::Album(a) => found.albums.push(a),

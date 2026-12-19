@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 pub use auth::Cookies;
-pub use parse::{thumbnail_url, Album, AlbumLink, AlbumPage, Artist, ArtistLink, ArtistPage, Channel, Item, Playlist, PlaylistPage, SearchResults, Shelf, Song};
+pub use parse::{thumbnail_url, Album, AlbumLink, AlbumPage, Artist, ArtistLink, ArtistPage, Channel, Item, Playlist, PlaylistPage, SearchMore, SearchResults, Shelf, Song};
 pub use player::{pick, Format, Stream, PART};
 
 /// The folder of trimmed real answers this crate's tests parse (`tests/fixtures`), for a dependent's tests.
@@ -214,9 +214,11 @@ const SUGGESTION_FIELDS: &str = reply!(
 );
 const SEARCH_FIELDS: &str = reply!(
     "contents(tabbedSearchResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(",
-    "itemSectionRenderer(contents(", rows!(), ")),musicShelfRenderer(contents(", rows!(), ")),",
+    "itemSectionRenderer(contents(", rows!(), ")),musicShelfRenderer(continuations,contents(", rows!(), ")),",
     "musicCardShelfRenderer(title,subtitle,thumbnail,subtitleBadges,buttons,menu,onTap,thumbnailOverlay,contents(", rows!(), ")))))))))"
 );
+/// A filtered search's next page (`search` of a shelf's continuation).
+const SEARCH_MORE_FIELDS: &str = reply!("continuationContents(musicShelfContinuation(continuations,contents(", rows!(), ")))");
 const RELEASE_FIELDS: &str = reply!(
     "contents(singleColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(gridRenderer(items(",
     "musicTwoRowItemRenderer(title,subtitle,thumbnailRenderer(musicThumbnailRenderer(thumbnail(thumbnails(url)))),",
@@ -777,7 +779,8 @@ impl InnerTube {
 
     /// What matches `query`, as music.youtube.com finds it: the unfiltered search (its top result and
     /// every kind ranked together: videos, profiles and playlists too), then the songs, albums and
-    /// artists of a filtered search each (one page, about 20, of each) that it lacks. Asked side by side;
+    /// artists of a filtered search each (one page, about 20, of each) that it lacks; `more` holds the
+    /// tokens [`Self::search_more`] reads the songs' and albums' next pages with. Asked side by side;
     /// then, side by side too, the lengths the unfiltered rows do not show and the added artists' pictures.
     pub async fn search<H: Http + Sync>(&self, http: &H, query: &str) -> Result<SearchResults, H::Error> {
         self.search_results(http, query, Search::<fn(&SearchResults)>::All(None)).await
@@ -876,6 +879,21 @@ impl InnerTube {
         self.search_results(http, query, Search::<fn(&SearchResults)>::Tracks).await
     }
 
+    /// The next page of a search's songs or albums, from the token [`SearchResults::more`] gave (or the
+    /// previous page's): about 20 more in YouTube's order, some perhaps already on an earlier page. Its
+    /// `more` holds the token of the page after it, of the same kind, or none at the end.
+    pub async fn search_more<H: Http + Sync>(&self, http: &H, token: &str) -> Result<SearchResults, H::Error> {
+        let v = self.search_request(http, "search", json!({ "continuation": token }), SEARCH_MORE_FIELDS).await?;
+        let mut found = parse::search_more(&v);
+        let next = parse::search_more_next(&v);
+        if !found.songs.is_empty() {
+            found.more.songs = next;
+        } else if !found.albums.is_empty() {
+            found.more.albums = next;
+        }
+        Ok(found)
+    }
+
     async fn search_results<H: Http + Sync>(&self, http: &H, query: &str, scope: Search<impl FnOnce(&SearchResults)>) -> Result<SearchResults, H::Error> {
         let tracks_only = matches!(scope, Search::Tracks);
         let listing = matches!(scope, Search::Listing(_));
@@ -886,7 +904,14 @@ impl InnerTube {
             }
             let v = self.search_page(http, query, filter).await?;
             let profiles = if filter == ALBUMS { Default::default() } else { parse::profile_ids(&v) };
-            Ok((parse::search(&v), profiles))
+            let mut found = parse::search(&v);
+            // One page of each kind: a caller asks the next with `search_more` when it needs it.
+            if filter == SONGS {
+                found.more.songs = parse::search_next(&v);
+            } else if filter == ALBUMS {
+                found.more.albums = parse::search_next(&v);
+            }
+            Ok((found, profiles))
         };
         // A video in the unfiltered answer needs a queue lookup even when
         // the songs filter is still in flight. Start that batch immediately.
@@ -922,6 +947,7 @@ impl InnerTube {
             .filter(|a| !tracks_only && link::same_name(query, &a.name)).cloned().collect();
         profiles.extend(song_profiles);
         // YouTube Music's songs lead, in the whole search's order; music videos and uploads follow, still found.
+        let songs_more = s.more.songs;
         let mut songs = merged(all.songs, s.songs, |s| &s.video_id);
         songs.sort_by_key(|x| x.video);
         let ids = missing_ids(songs.iter().filter(|s| !early_ids.contains(&s.video_id)));
@@ -940,7 +966,7 @@ impl InnerTube {
         let listings = async {
             // Only a song credited to a profile can need the artist filter to resolve its owner.
             if tracks_only && !songs.iter().flat_map(|s| &s.artists).any(|a| profiles.contains(&a.id)) {
-                return Ok(SearchResults { songs, playlists: all.playlists, ..Default::default() });
+                return Ok(SearchResults { songs, playlists: all.playlists, more: SearchMore { songs: songs_more, albums: None }, ..Default::default() });
             }
             // The unfiltered rows can already name both an artist and a channel.
             // Start those pages now. The complete artist list still decides the match.
@@ -996,7 +1022,7 @@ impl InnerTube {
             let (mut pictured, mut others): (Vec<Artist>, Vec<Artist>) = unlisted.partition(|a| leading.contains(&a.id) || close(query, &a.name));
             // An artist's own channel is the artist to whoever searches: its videos are the artist's.
             let listed = artists.iter().chain(&pictured).chain(&others);
-            let mut found = SearchResults { songs, playlists: all.playlists, ..Default::default() };
+            let mut found = SearchResults { songs, playlists: all.playlists, more: SearchMore { songs: songs_more, albums: None }, ..Default::default() };
             let alike = link::candidates(listed, &profiles, query, tracks_only.then_some(found.songs.as_slice()));
             // Full pages already supply the pictures of the artists being matched.
             let portraits = pictured.iter().filter(|a| matches!(scope, Search::All(_)) && a.thumbnail.is_none() && !alike.iter().any(|b| b.id == a.id))
@@ -1018,7 +1044,9 @@ impl InnerTube {
                 let looked: Vec<_> = answers.into_iter().flatten().collect();
                 let linked = self.linked_channels(&alike, &profiles, &looked);
                 if !tracks_only {
-                    found.albums = merged(all.albums, albums?.0.albums, |a| &a.id);
+                    let albums = albums?.0;
+                    found.albums = merged(all.albums, albums.albums, |a| &a.id);
+                    found.more.albums = albums.more.albums;
                 }
                 for list in [&mut artists, &mut pictured, &mut others] {
                     list.retain(|a| !linked.iter().any(|(channel, _)| channel.id == a.id));
@@ -1621,7 +1649,7 @@ impl InnerTube {
             both(self.liked_songs(http), both(self.library_albums(http), both(self.library_artists(http), self.library_playlists(http)))).await;
         // Others' playlists saved to the library; the songs, albums and artists still come without them.
         let playlists = playlists.map(|v| v.into_iter().filter(|p| p.author.is_some()).collect()).unwrap_or_default();
-        Ok(SearchResults { songs: songs?, albums: albums?, artists: artists?, playlists })
+        Ok(SearchResults { songs: songs?, albums: albums?, artists: artists?, playlists, ..Default::default() })
     }
 
     /// Likes `video` (`on`) or takes the like back.
@@ -1918,6 +1946,47 @@ pub(crate) mod tests {
         }
         assert!(lengths[0].url.contains("/music/get_queue"));
         assert_eq!(body(&lengths[0])["videoIds"], serde_json::json!(["3rpQTqpFTF4", "52fNscjkST4", "PC_X11CGQu4"]), "the video showing no length, the songs no album");
+    }
+
+    /// A filtered search reads one page of songs and of albums and returns where each goes on; the next
+    /// pages are read only when asked, each with the token of the page after it, none past the last.
+    #[test]
+    fn a_search_reads_one_page_and_gives_its_songs_and_albums_next_pages() {
+        let shelf = "/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/1/musicShelfRenderer";
+        let paged = |name: &str| {
+            let mut v: Value = serde_json::from_str(&fixture(name)).unwrap();
+            v.pointer_mut(shelf).unwrap()["continuations"] = serde_json::json!([{ "nextContinuationData": { "continuation": format!("{name}-2") } }]);
+            v.to_string()
+        };
+        let (all, s, al, ar) = (fixture("search_all"), paged("search_songs"), paged("search_albums"), paged("search_artists"));
+        let fake = Fake::answering(&[(200, &all), (200, &s), (200, &al), (200, &ar), (200, &fixture("queue"))]);
+        let found = ready(InnerTube::default().search(&fake, "daft punk")).unwrap();
+        assert_eq!(found.more, SearchMore { songs: Some("search_songs-2".into()), albums: Some("search_albums-2".into()) }, "the artists' page is not offered");
+        let titles: Vec<&str> = found.songs.iter().map(|s| s.title.as_str()).collect();
+        assert!(!titles.contains(&"Contact (Drumless Edition)"), "the second page is not read: {titles:?}");
+        let asked = fake.asked();
+        assert!(asked.iter().filter_map(|r| r.body.as_deref()).all(|b| !b.contains("continuation")), "no next page asked");
+
+        // The songs' second page, which goes on to a third
+        let mut more: Value = serde_json::from_str(&fixture("search_songs_more")).unwrap();
+        more["continuationContents"]["musicShelfContinuation"]["continuations"] = serde_json::json!([{ "nextContinuationData": { "continuation": "search_songs-3" } }]);
+        let fake = Fake::answering(&[(200, &more.to_string())]);
+        let page = ready(InnerTube::default().search_more(&fake, "search_songs-2")).unwrap();
+        let titles: Vec<&str> = page.songs.iter().map(|s| s.title.as_str()).collect();
+        let at = |t: &str| titles.iter().position(|x| *x == t).unwrap_or_else(|| panic!("{t} missing from {titles:?}"));
+        assert!(at("Contact (Drumless Edition)") < at("Finale (From \"TRON: Legacy\"/Score)"));
+        assert_eq!(page.more, SearchMore { songs: Some("search_songs-3".into()), albums: None });
+        let asked = fake.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].url, "https://music.youtube.com/youtubei/v1/search?prettyPrint=false");
+        assert_eq!(serde_json::from_str::<Value>(asked[0].body.as_deref().unwrap()).unwrap()["continuation"], "search_songs-2");
+
+        // The albums' last page names no page after it
+        let fake = Fake::answering(&[(200, &fixture("search_albums_more"))]);
+        let page = ready(InnerTube::default().search_more(&fake, "search_albums-2")).unwrap();
+        let albums: Vec<&str> = page.albums.iter().map(|a| a.title.as_str()).collect();
+        assert_eq!(albums[albums.len() - 2..], ["Bob (I miss Daft Punk Mix)", "Made of Steel: A Tropical Tribute to the Songs of Daft Punk"]);
+        assert_eq!(page.more, SearchMore::default());
     }
 
     /// A song whose row shows neither length nor album is given both from the queue; one it shows
