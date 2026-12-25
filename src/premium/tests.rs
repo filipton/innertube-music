@@ -506,3 +506,129 @@ fn signing_out_or_switching_to_lite_skips_premium_backups() {
         assert!(http.asked()[1].header("Cookie").is_none());
     }
 }
+
+const BOT_CHECK: &str = r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}}"#;
+
+fn lite() -> InnerTube {
+    let yt = fresh_session();
+    ready(yt.channels(&Fake::answering(&[(200, &switcher("Premium Lite", "Premium Lite"))]))).unwrap();
+    // A visitor YouTube knows is not asked twice.
+    yt.set_visitor(Some("known".into()));
+    yt
+}
+
+/// Standard audio whose URLs all need the player's script.
+fn encrypted_standard() -> String {
+    encrypted().replace("774", "251")
+}
+
+fn signed(http: &Fake) -> Vec<bool> {
+    http.asked().iter().map(|r| r.header("Cookie").is_some()).collect()
+}
+
+#[test]
+fn a_bot_check_plays_through_the_account_on_every_plan() {
+    let free = fresh_session();
+    ready(free.channels(&Fake::answering(&[(200, &fixture("accounts_list"))]))).unwrap();
+    free.set_visitor(Some("known".into()));
+    let body = encrypted_standard();
+    for (yt, tried_first) in [(lite(), false), (free, true)] {
+        let mut answers = vec![(200, BOT_CHECK), (200, body.as_str()), (200, PLAYER), (200, &body), (200, &body)];
+        if tried_first {
+            answers.insert(0, (200, &body));
+        }
+        let http = Fake::answering(&answers);
+        let mut premium = Premium::default();
+        for id in ["one", "two"] {
+            let stream = ready(premium.player(&yt, &http, id)).unwrap();
+            assert_eq!((stream.format.itag, stream.format.url.as_str()), (251, "https://r.googlevideo.com/media?keep=a%20b&n=new-input&sig=em%2Bngis"));
+        }
+        // The second song costs one request: the player that takes nori for a bot is not asked again.
+        assert_eq!(http.asked().len(), answers.len());
+        assert_eq!(signed(&http)[answers.len() - 5..], [false, true, false, true, true]);
+    }
+}
+
+#[test]
+fn a_blocked_premium_account_keeps_its_quality() {
+    let http = Fake::answering(&[(200, &direct_audio())]);
+    let mut premium = Premium { blocked: Some(Instant::now()), ..Default::default() };
+    assert_eq!(ready(premium.player(&signed_in(), &http, "v")).unwrap().format.itag, 774);
+}
+
+#[test]
+fn a_bot_check_signed_out_or_without_account_audio_keeps_its_reason() {
+    let out = InnerTube::default();
+    out.set_visitor(Some("known".into()));
+    for (yt, answers) in [(out, vec![(200, BOT_CHECK)]), (lite(), vec![(200, BOT_CHECK), (200, BOT_CHECK)])] {
+        let http = Fake::answering(&answers);
+        assert!(matches!(ready(Premium::default().player(&yt, &http, "v")), Err(Error::Unplayable(r)) if player::bot_check(&r)));
+        assert_eq!(http.asked().len(), answers.len());
+    }
+}
+
+#[test]
+fn other_refusals_do_not_use_the_account() {
+    let http = Fake::answering(&[(200, &fixture("unplayable"))]);
+    let mut premium = Premium::default();
+    assert!(ready(premium.player(&lite(), &http, "v")).is_err());
+    assert_eq!(http.asked().len(), 1);
+    assert!(premium.blocked.is_none());
+}
+
+#[test]
+fn the_standard_player_is_used_again_once_it_answers() {
+    let http = Fake::answering(&[(200, BOT_CHECK), (200, &fixture("player")), (200, &fixture("player"))]);
+    let mut premium = Premium { blocked: Some(Instant::now()), ..Default::default() };
+    let yt = lite();
+    for id in ["one", "two"] {
+        assert_eq!(ready(premium.player(&yt, &http, id)).unwrap().format.itag, 251);
+    }
+    assert_eq!(signed(&http), [true, false, false]);
+}
+
+/// A 403 on the account's URL reads the script again at once: a pause would leave nothing to play.
+#[test]
+fn a_refused_account_url_is_resolved_with_a_new_script() {
+    let body = encrypted_standard();
+    let http = Fake::answering(&[(200, BOT_CHECK), (200, &body), (200, PLAYER), (200, &body), (200, &body), (200, PLAYER), (200, &body), (200, &body)]);
+    let yt = lite();
+    let mut premium = Premium::default();
+    let first = ready(premium.player(&yt, &http, "v")).unwrap();
+    assert_eq!(ready(premium.fallback(&yt, &http, "v", first)).unwrap().format.itag, 251);
+    assert_eq!(ready(premium.player(&yt, &http, "next")).unwrap().format.itag, 251);
+    assert_eq!(http.asked().len(), 8);
+}
+
+#[test]
+fn a_stale_saved_script_is_replaced_while_blocked() {
+    let body = encrypted_standard();
+    let http = Fake::answering(&[(200, &body), (200, PLAYER), (200, &body)]);
+    let mut premium = Premium { blocked: Some(Instant::now()), ..Premium::from_cache(12345, "broken".into()) };
+    assert_eq!(ready(premium.player(&lite(), &http, "v")).unwrap().format.itag, 251);
+    assert_eq!(premium.cached_player().unwrap().0, 24680);
+}
+
+/// The script is megabytes: one nori cannot read is not downloaded for every song, one that did not
+/// arrive is.
+#[test]
+fn an_unreadable_script_is_not_downloaded_for_every_song() {
+    let body = encrypted_standard();
+    for (status, source, downloads) in [(200, "broken", 1), (500, "", 2)] {
+        let mut answers = Vec::new();
+        for song in 0..2 {
+            answers.push((200, body.as_str()));
+            if song < downloads {
+                answers.push((status, source));
+            }
+            answers.push((200, BOT_CHECK));
+        }
+        let http = Fake::answering(&answers);
+        let mut premium = Premium { blocked: Some(Instant::now()), ..Default::default() };
+        let yt = lite();
+        for id in ["one", "two"] {
+            assert!(ready(premium.player(&yt, &http, id)).is_err());
+        }
+        assert_eq!(http.asked().len(), answers.len());
+    }
+}

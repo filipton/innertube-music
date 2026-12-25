@@ -1555,9 +1555,22 @@ impl InnerTube {
     /// Requests Home for a two-letter country code such as `JP`. None lets YouTube choose.
     /// The preference follows only this feed's browse requests, including its continuations.
     pub async fn home_in<H: Http + Sync>(&self, http: &H, country: Option<&str>) -> Result<Vec<Shelf>, H::Error> {
+        Ok(self.home_feed(http, country, None).await?.0)
+    }
+
+    /// The shelves and (params, label) choices of Home. Pass one choice's opaque params
+    /// on the next call for its shelves. Continuations already encode the choice.
+    pub async fn home_feed<H: Http + Sync>(&self, http: &H, country: Option<&str>, params: Option<&str>) -> Result<(Vec<Shelf>, Vec<(String, String)>), H::Error> {
         let region = country.map(|code| ("gl", code));
         let client = Client { extra: region.as_slice(), ..WEB_REMIX };
-        let (mut shelves, mut next) = parse::feed(&self.call(&client, http, "browse", json!({ "browseId": "FEmusic_home" })).await?);
+        let mut body = json!({ "browseId": "FEmusic_home" });
+        if let Some(params) = params {
+            body["params"] = json!(params);
+        }
+        let first = self.call(&client, http, "browse", body).await?;
+        let filters = if params.is_none() { parse::home_filters(&first) } else { Vec::new() };
+        let (mut shelves, mut next) = parse::feed(&first);
+        drop(first);
         for _ in 1..HOME_PAGES {
             let Some(token) = next.take() else { break };
             let (more, after) = parse::feed(&self.call(&client, http, "browse", json!({ "continuation": token })).await?);
@@ -1566,7 +1579,7 @@ impl InnerTube {
         }
         let songs = shelves.iter_mut().flat_map(|s| &mut s.items).filter_map(|i| if let Item::Song(s) = i { Some(s) } else { None });
         self.fill_lengths(http, songs).await;
-        Ok(shelves)
+        Ok((shelves, filters))
     }
 
     /// A page of the account's library, signed in only.

@@ -65,6 +65,13 @@ pub(crate) fn wants_visitor(v: &Value) -> bool {
     v.pointer("/playabilityStatus/status").and_then(Value::as_str) == Some("LOGIN_REQUIRED")
 }
 
+/// Whether an unplayable video's `reason` is YouTube's bot check, which refuses the listener and not the
+/// video. The player is always asked in English.
+#[cfg(feature = "premium")]
+pub(crate) fn bot_check(reason: &str) -> bool {
+    reason.contains("not a bot")
+}
+
 /// Served URLs last this long when YouTube does not say (its usual 6 hours, less a margin).
 const USUAL_EXPIRY: Duration = Duration::from_secs(5 * 3600);
 

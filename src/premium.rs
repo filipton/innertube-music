@@ -17,6 +17,11 @@ use url::{form_urlencoded, Url};
 pub struct Premium {
     saved: Option<Prepared>,
     failed: Option<Instant>,
+    /// When YouTube last took the standard player for a bot. Until [BLOCKED] has passed, songs come
+    /// through the account, whatever its plan.
+    blocked: Option<Instant>,
+    /// When a downloaded player script last turned out to be of no use.
+    unreadable: Option<Instant>,
     mask_rejected: bool,
     backups: VecDeque<(String, Backup)>,
 }
@@ -85,6 +90,10 @@ const MUSIC_FIELDS: &str = concat!(
 const MAX_CACHE: usize = 512 * 1024;
 const MAX_SOURCE: usize = 4 * 1024 * 1024;
 const COOLDOWN: Duration = Duration::from_secs(15 * 60);
+/// How long the standard player is left alone after a bot check, so not every song waits for a refusal.
+const BLOCKED: Duration = Duration::from_secs(60 * 60);
+/// What a blocked listener's account is asked for, best first. An AAC backup is kept for Premium Opus only.
+const ACCOUNT: [&[u32]; 3] = [&[774, 141], &[251], &[140]];
 
 /// Only the playing song and the next song can await a history report.
 #[derive(Default)]
@@ -141,12 +150,73 @@ impl Premium {
     }
 
     /// Prefer Premium Opus, then Premium AAC. Any failure to resolve them
-    /// leaves the standard player in charge of the result.
+    /// leaves the standard player in charge of the result. If YouTube takes that one for a bot, the
+    /// account's own audio plays, on every plan.
     pub async fn player<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> crate::Result<Stream, H::Error> {
-        if let Some(stream) = self.music(yt, http, video).await {
-            return Ok(stream);
+        if !self.is_blocked() {
+            if let Some(stream) = self.music(yt, http, video).await {
+                return Ok(stream);
+            }
         }
-        yt.player(http, video).await
+        self.standard(yt, http, video).await
+    }
+
+    fn is_blocked(&self) -> bool {
+        self.blocked.is_some_and(|t| t.elapsed() < BLOCKED)
+    }
+
+    /// The standard player, or the account's own audio while YouTube takes that player for a bot.
+    async fn standard<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> crate::Result<Stream, H::Error> {
+        let blocked = self.is_blocked();
+        if blocked {
+            if let Some(stream) = self.account(yt, http, video).await {
+                return Ok(stream);
+            }
+        }
+        let answer = yt.player(http, video).await;
+        match &answer {
+            Ok(_) => self.blocked = None,
+            Err(Error::Unplayable(reason)) if player::bot_check(reason) => {
+                self.blocked = Some(Instant::now());
+                if !blocked {
+                    if let Some(stream) = self.account(yt, http, video).await {
+                        return Ok(stream);
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        answer
+    }
+
+    /// The best audio the signed-in account is served, Premium or not. Nothing else plays then, so
+    /// unlike [Self::music] it does not pause after a refused URL.
+    async fn account<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> Option<Stream> {
+        yt.plans()?;
+        let mut answer = self.request(yt, http, video).await?;
+        if self.saved.is_some() {
+            // Fails when the saved script is of no use, which also drops it.
+            if let Some(stream) = self.account_stream(&answer) {
+                return Some(stream);
+            }
+        }
+        let scripted = ACCOUNT.iter().any(|itags| candidates(&answer, itags).iter().any(|(_, media)| media.needs_script()));
+        if scripted && self.saved.is_none() && !self.unreadable.is_some_and(|t| t.elapsed() < COOLDOWN) && self.learn(http, asset(&answer)).await.is_some() {
+            // Only an answer to the learned timestamp matches the script.
+            answer = self.request(yt, http, video).await?;
+            let stream = self.account_stream(&answer);
+            if self.saved.is_none() {
+                self.unreadable = Some(Instant::now());
+            }
+            if stream.is_some() {
+                return stream;
+            }
+        }
+        self.account_stream(&answer)
+    }
+
+    fn account_stream(&mut self, answer: &Value) -> Option<Stream> {
+        ACCOUNT.iter().find_map(|itags| self.stream(answer, candidates(answer, itags)))
     }
 
     /// After a server refuses a Premium URL, try AAC if available, then the
@@ -154,7 +224,11 @@ impl Premium {
     pub async fn fallback<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str, mut failed: Stream) -> crate::Result<Stream, H::Error> {
         if !yt.try_premium(http).await {
             self.backups.clear();
-            return yt.player(http, video).await;
+            if self.is_blocked() {
+                // The account's own URL was refused: read YouTube's player script anew.
+                self.invalidate();
+            }
+            return self.standard(yt, http, video).await;
         }
         if failed.format.itag == 774 {
             if let Some(aac) = failed.formats.iter().find(|f| f.itag == 141) {
@@ -165,10 +239,10 @@ impl Premium {
                 return Ok(aac);
             }
         }
-        if matches!(failed.format.itag, 774 | 141) {
+        if matches!(failed.format.itag, 774 | 141) || self.is_blocked() {
             self.invalidate();
         }
-        yt.player(http, video).await
+        self.standard(yt, http, video).await
     }
 
     async fn backup<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str, failed: &Stream) -> Option<Stream> {
@@ -285,13 +359,18 @@ impl Premium {
 
     async fn learn<H: Http + Sync>(&mut self, http: &H, asset: Option<&str>) -> Option<()> {
         let source = source(http, asset).await?;
-        let (timestamp, full) = script::program(&source)?;
+        self.saved = Self::prepare(&source);
+        self.unreadable = self.saved.is_none().then(Instant::now);
+        self.saved.is_some().then_some(())
+    }
+
+    fn prepare(source: &str) -> Option<Prepared> {
+        let (timestamp, full) = script::program(source)?;
         let script = Script::load(&full)?;
         // Exercise both branches before saving the reachable declarations.
         script.apply("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz", "0123456789abcdef")?;
         let program = script.prepared().filter(|s| s.len() <= MAX_CACHE)?;
-        self.saved = Some(Prepared { timestamp, program, script: None });
-        Some(())
+        Some(Prepared { timestamp, program, script: None })
     }
 }
 
