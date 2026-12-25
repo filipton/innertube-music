@@ -114,6 +114,9 @@ YouTube can take the standard player for a bot ("Sign in to confirm you're not a
 session then plays through its own account on every plan, Premium Lite included, and leaves the
 standard player alone for an hour. This path does not pause after a refused URL.
 
+Some videos are "not available" to the standard player only. A signed-in session plays each of them
+through its account too, and the next song asks the standard player first again.
+
 The first URL that needs JavaScript triggers a player download. QuickJS runs only during URL resolution.
 Later songs reuse the same functions without checking the player version. To keep them across restarts,
 save the timestamp and source from `cached_player()` in a trusted local cache. Restore them with

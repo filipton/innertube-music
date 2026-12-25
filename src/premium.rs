@@ -150,7 +150,7 @@ impl Premium {
     }
 
     /// Prefer Premium Opus, then Premium AAC. Any failure to resolve them
-    /// leaves the standard player in charge of the result. If YouTube takes that one for a bot, the
+    /// leaves the standard player in charge of the result. If YouTube refuses that one, the
     /// account's own audio plays, on every plan.
     pub async fn player<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> crate::Result<Stream, H::Error> {
         if !self.is_blocked() {
@@ -165,7 +165,8 @@ impl Premium {
         self.blocked.is_some_and(|t| t.elapsed() < BLOCKED)
     }
 
-    /// The standard player, or the account's own audio while YouTube takes that player for a bot.
+    /// The standard player, or the account's own audio for a video YouTube refuses it and while YouTube
+    /// takes it for a bot.
     async fn standard<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> crate::Result<Stream, H::Error> {
         let blocked = self.is_blocked();
         if blocked {
@@ -176,8 +177,11 @@ impl Premium {
         let answer = yt.player(http, video).await;
         match &answer {
             Ok(_) => self.blocked = None,
-            Err(Error::Unplayable(reason)) if player::bot_check(reason) => {
-                self.blocked = Some(Instant::now());
+            Err(Error::Unplayable(reason)) => {
+                // Any other refusal is about this video: some are not served to the standard player at all.
+                if player::bot_check(reason) {
+                    self.blocked = Some(Instant::now());
+                }
                 if !blocked {
                     if let Some(stream) = self.account(yt, http, video).await {
                         return Ok(stream);

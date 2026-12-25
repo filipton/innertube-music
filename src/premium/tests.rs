@@ -207,11 +207,11 @@ fn signed_out_never_loads_the_player() {
 
 #[test]
 fn a_failed_premium_request_preserves_the_standard_error() {
-    let http = Fake::answering(&[(401, ""), (200, &fixture("unplayable"))]);
+    let http = Fake::answering(&[(401, ""), (200, &fixture("unplayable")), (401, "")]);
     let yt = signed_in();
     assert!(matches!(ready(Premium::default().player(&yt, &http, "v")), Err(crate::Error::Unplayable(_))));
     assert!(yt.cookies().is_some());
-    assert_eq!(http.asked().len(), 2);
+    assert_eq!(http.asked().len(), 3);
 }
 
 #[test]
@@ -567,13 +567,32 @@ fn a_bot_check_signed_out_or_without_account_audio_keeps_its_reason() {
     }
 }
 
+/// YouTube serves some videos to the account only: they are "not available" to the standard player.
 #[test]
-fn other_refusals_do_not_use_the_account() {
-    let http = Fake::answering(&[(200, &fixture("unplayable"))]);
+fn a_video_refused_to_the_standard_player_plays_through_the_account() {
+    let body = encrypted_standard();
+    let http = Fake::answering(&[(200, &fixture("unplayable")), (200, &body), (200, PLAYER), (200, &body), (200, &fixture("player"))]);
     let mut premium = Premium::default();
-    assert!(ready(premium.player(&lite(), &http, "v")).is_err());
-    assert_eq!(http.asked().len(), 1);
-    assert!(premium.blocked.is_none());
+    let yt = lite();
+    for id in ["refused", "next"] {
+        assert_eq!(ready(premium.player(&yt, &http, id)).unwrap().format.itag, 251);
+    }
+    // The refusal was about one video: the next song asks the standard player first again.
+    assert_eq!(signed(&http), [false, true, false, true, false]);
+}
+
+#[test]
+fn a_video_nobody_is_served_keeps_the_reason() {
+    let refused = fixture("unplayable");
+    let out = InnerTube::default();
+    out.set_visitor(Some("known".into()));
+    for (yt, asked) in [(out, 1), (lite(), 2)] {
+        let http = Fake::answering(&vec![(200, refused.as_str()); asked]);
+        let mut premium = Premium::default();
+        assert!(matches!(ready(premium.player(&yt, &http, "v")), Err(Error::Unplayable(_))));
+        assert_eq!(http.asked().len(), asked);
+        assert!(premium.blocked.is_none());
+    }
 }
 
 #[test]
