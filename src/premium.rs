@@ -24,6 +24,10 @@ pub struct Premium {
     unreadable: Option<Instant>,
     mask_rejected: bool,
     backups: VecDeque<(String, Backup)>,
+    /// The URLs [Self::account] gave last: a refused one means a new player script.
+    own: VecDeque<String>,
+    /// Only AAC 140 is wanted ([Self::aac]).
+    aac: bool,
 }
 
 // The caller can resolve the next song while the current one is opening.
@@ -94,6 +98,7 @@ const COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const BLOCKED: Duration = Duration::from_secs(60 * 60);
 /// What a blocked listener's account is asked for, best first. An AAC backup is kept for Premium Opus only.
 const ACCOUNT: [&[u32]; 3] = [&[774, 141], &[251], &[140]];
+const ACCOUNT_AAC: [&[u32]; 1] = [&[140]];
 
 /// Only the playing song and the next song can await a history report.
 #[derive(Default)]
@@ -136,6 +141,12 @@ impl PendingPlays {
 }
 
 impl Premium {
+    /// For a caller that needs standard AAC in MP4 (itag 140) and cannot play Opus. The standard player
+    /// plays, its AAC in `Stream::formats`; the account's own AAC plays only when YouTube refuses that one.
+    pub fn aac() -> Self {
+        Self { aac: true, ..Self::default() }
+    }
+
     /// Restore the timestamp and source returned by [Self::cached_player].
     /// The interpreter starts only if a stream needs it.
     pub fn from_cache(timestamp: u32, program: String) -> Self {
@@ -153,7 +164,7 @@ impl Premium {
     /// leaves the standard player in charge of the result. If YouTube refuses that one, the
     /// account's own audio plays, on every plan.
     pub async fn player<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> crate::Result<Stream, H::Error> {
-        if !self.is_blocked() {
+        if !self.aac && !self.is_blocked() {
             if let Some(stream) = self.music(yt, http, video).await {
                 return Ok(stream);
             }
@@ -193,9 +204,26 @@ impl Premium {
         answer
     }
 
+    fn wanted(&self) -> &'static [&'static [u32]] {
+        if self.aac {
+            &ACCOUNT_AAC
+        } else {
+            &ACCOUNT
+        }
+    }
+
     /// The best audio the signed-in account is served, Premium or not. Nothing else plays then, so
     /// unlike [Self::music] it does not pause after a refused URL.
     async fn account<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> Option<Stream> {
+        let stream = self.account_audio(yt, http, video).await?;
+        if self.own.len() == PENDING {
+            self.own.pop_front();
+        }
+        self.own.push_back(stream.format.url.clone());
+        Some(stream)
+    }
+
+    async fn account_audio<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> Option<Stream> {
         yt.plans()?;
         let mut answer = self.request(yt, http, video).await?;
         if self.saved.is_some() {
@@ -204,7 +232,7 @@ impl Premium {
                 return Some(stream);
             }
         }
-        let scripted = ACCOUNT.iter().any(|itags| candidates(&answer, itags).iter().any(|(_, media)| media.needs_script()));
+        let scripted = self.wanted().iter().any(|itags| candidates(&answer, itags).iter().any(|(_, media)| media.needs_script()));
         if scripted && self.saved.is_none() && !self.unreadable.is_some_and(|t| t.elapsed() < COOLDOWN) && self.learn(http, asset(&answer)).await.is_some() {
             // Only an answer to the learned timestamp matches the script.
             answer = self.request(yt, http, video).await?;
@@ -220,15 +248,16 @@ impl Premium {
     }
 
     fn account_stream(&mut self, answer: &Value) -> Option<Stream> {
-        ACCOUNT.iter().find_map(|itags| self.stream(answer, candidates(answer, itags)))
+        self.wanted().iter().find_map(|itags| self.stream(answer, candidates(answer, itags)))
     }
 
     /// After a server refuses a Premium URL, try AAC if available, then the
     /// standard player. Call again if the AAC URL also fails.
     pub async fn fallback<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str, mut failed: Stream) -> crate::Result<Stream, H::Error> {
-        if !yt.try_premium(http).await {
+        let own = self.is_blocked() || self.own.contains(&failed.format.url);
+        if self.aac || !yt.try_premium(http).await {
             self.backups.clear();
-            if self.is_blocked() {
+            if own {
                 // The account's own URL was refused: read YouTube's player script anew.
                 self.invalidate();
             }
@@ -243,7 +272,7 @@ impl Premium {
                 return Ok(aac);
             }
         }
-        if matches!(failed.format.itag, 774 | 141) || self.is_blocked() {
+        if matches!(failed.format.itag, 774 | 141) || own {
             self.invalidate();
         }
         self.standard(yt, http, video).await

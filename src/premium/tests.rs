@@ -581,6 +581,39 @@ fn a_video_refused_to_the_standard_player_plays_through_the_account() {
     assert_eq!(signed(&http), [false, true, false, true, false]);
 }
 
+/// The account's URL of a video refused to the standard player is itself refused: the script is read again.
+#[test]
+fn a_refused_url_of_such_a_video_reads_the_script_again() {
+    let body = encrypted_standard();
+    let refused = fixture("unplayable");
+    for mut premium in [Premium::default(), Premium::aac()] {
+        let body = if premium.aac { body.replace("251", "140").replace("audio/webm; codecs=\\\"opus\\\"", "audio/mp4") } else { body.clone() };
+        let one = [(200, refused.as_str()), (200, body.as_str()), (200, PLAYER), (200, &body)];
+        let http = Fake::answering(&[one, one].concat());
+        let yt = lite();
+        let first = ready(premium.player(&yt, &http, "v")).unwrap();
+        let again = ready(premium.fallback(&yt, &http, "v", first)).unwrap();
+        assert_eq!(again.format.itag, if premium.aac { 140 } else { 251 });
+        assert_eq!(http.asked().len(), 8);
+    }
+}
+
+/// AAC only: a Premium account is not asked while the standard player plays, and gives its AAC, not Opus.
+#[test]
+fn aac_asks_the_account_only_after_a_refusal() {
+    let own = music(json!([
+        {"itag":774,"url":"https://r.googlevideo.com/opus","mimeType":"audio/webm; codecs=\"opus\""},
+        {"itag":140,"url":"https://r.googlevideo.com/aac","mimeType":"audio/mp4; codecs=\"mp4a.40.2\""}
+    ]));
+    let http = Fake::answering(&[(200, &fixture("player")), (200, &fixture("unplayable")), (200, &own)]);
+    let yt = signed_in();
+    yt.set_visitor(Some("known".into()));
+    let mut premium = Premium::aac();
+    assert!(ready(premium.player(&yt, &http, "v")).unwrap().formats.iter().any(|f| f.itag == 140));
+    assert_eq!(ready(premium.player(&yt, &http, "refused")).unwrap().format.url, "https://r.googlevideo.com/aac");
+    assert_eq!(signed(&http), [false, false, true]);
+}
+
 #[test]
 fn a_video_nobody_is_served_keeps_the_reason() {
     let refused = fixture("unplayable");

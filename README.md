@@ -117,6 +117,9 @@ standard player alone for an hour. This path does not pause after a refused URL.
 Some videos are "not available" to the standard player only. A signed-in session plays each of them
 through its account too, and the next song asks the standard player first again.
 
+If your player needs AAC in MP4, create the resolver with `Premium::aac()`. It plays standard audio, with
+itag 140 in `Stream::formats`, and asks the account only when YouTube refuses the standard player.
+
 The first URL that needs JavaScript triggers a player download. QuickJS runs only during URL resolution.
 Later songs reuse the same functions without checking the player version. To keep them across restarts,
 save the timestamp and source from `cached_player()` in a trusted local cache. Restore them with
