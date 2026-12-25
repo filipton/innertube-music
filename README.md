@@ -103,12 +103,16 @@ To add a listen to the account's history, call `yt.report_play(&http, video_id).
 The session keeps the reporting addresses for the two most recent songs until use or expiry.
 Resolving a URL alone never adds a listen.
 
-Signed-out listeners and Premium Lite channels go straight to visionOS. The resolver reads the plan
+Signed-out listeners and Premium Lite channels go straight to visionOS, unless it is blocked (see below). The resolver reads the plan
 from `yt.channels(&http).await`. If the session has no channel list yet, the resolver checks once
 before the first signed-in playback. Listing channels again refreshes the plan, including after an upgrade.
 
 For other plans, including unknown ones, the resolver asks YouTube Music about each song.
 When the resolver needs the standard player, the extra request costs one round trip.
+
+YouTube can take the standard player for a bot ("Sign in to confirm you're not a bot"). A signed-in
+session then plays through its own account on every plan, Premium Lite included, and leaves the
+standard player alone for an hour. This path does not pause after a refused URL.
 
 The first URL that needs JavaScript triggers a player download. QuickJS runs only during URL resolution.
 Later songs reuse the same functions without checking the player version. To keep them across restarts,
