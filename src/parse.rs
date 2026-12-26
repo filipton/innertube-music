@@ -1006,6 +1006,23 @@ pub(crate) fn home_filters(v: &Value) -> Vec<(String, String)> {
     }).collect()
 }
 
+/// History groups its rows under localized headings such as "This week". The headings
+/// are neither play timestamps nor reliable boundaries for a rolling period.
+pub(crate) fn history(v: &Value) -> Option<(Vec<Song>, Option<String>)> {
+    let list = v.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer")
+        .or_else(|| v.pointer("/continuationContents/sectionListContinuation"))?;
+    let groups = list.get("contents")?.as_array()?;
+    let shelves = groups.iter().flat_map(|s| std::iter::once(s).chain(sections(s, "/itemSectionRenderer/contents")))
+        .filter_map(|s| s.get("musicShelfRenderer"));
+    let entries = songs(shelves.flat_map(|s| shelf_items(s, false)));
+    if entries.is_empty() && groups.iter().any(|g| g.get("musicNotifierShelfRenderer").is_some()) {
+        return None;
+    }
+    let next = str_at(list, "/continuations/0/nextContinuationData/continuation").map(str::to_string)
+        .or_else(|| more_rows(list.get("contents")));
+    Some((entries, next))
+}
+
 /// A feed page (`browse` of `FEmusic_home`, or its continuation): its shelves, and the token of the
 /// page after it.
 pub(crate) fn feed(v: &Value) -> (Vec<Shelf>, Option<String>) {

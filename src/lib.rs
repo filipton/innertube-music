@@ -1598,6 +1598,23 @@ impl InnerTube {
         Ok(items)
     }
 
+    /// Recent account history, newest first. Each occurrence counts, even when the same
+    /// song is listed in more than one group. No per-play timestamp is available.
+    pub async fn history<H: Http + Sync>(&self, http: &H) -> Result<Vec<Song>, H::Error> {
+        self.account()?;
+        let mut body = json!({ "browseId": "FEmusic_history" });
+        let mut songs = Vec::new();
+        for _ in 0..LIBRARY_PAGES {
+            let page = self.call(&WEB_REMIX, http, "browse", body).await?;
+            let (entries, next) = parse::history(&page).ok_or_else(|| Error::Parse("No history list".into()))?;
+            songs.extend(entries);
+            let Some(token) = next else { break };
+            body = json!({ "continuation": token });
+        }
+        self.fill_lengths(http, songs.iter_mut().filter(|s| s.duration == 0)).await;
+        Ok(songs)
+    }
+
     /// The playlists in the account's library ("Liked music" among them), then those youtube.com's
     /// library adds: playlists saved there from other channels, which YouTube Music's leaves out
     /// (`parse::youtube_library_playlists`). Asked side by side; youtube.com's unanswered, YouTube
@@ -3215,12 +3232,36 @@ pub(crate) mod tests {
         assert_eq!(alone.len(), 2);
     }
 
+    #[test]
+    fn history_preserves_repeats_between_shelves_and_pages() {
+        let row = json!({"musicResponsiveListItemRenderer":{
+            "playlistItemData":{"videoId":"track"},
+            "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song"}]}}}],
+            "fixedColumns":[{"musicResponsiveListItemFixedColumnRenderer":{"text":{"runs":[{"text":"3:15"}]}}}]
+        }});
+        let group = |title| json!({"musicShelfRenderer":{"title":{"runs":[{"text":title}]},"contents":[row]}});
+        let first = json!({"contents":{"singleColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{
+            "contents":[group("Today"),group("Yesterday")],"continuations":[{"nextContinuationData":{"continuation":"older"}}]
+        }}}}]}}});
+        let more = json!({"continuationContents":{"sectionListContinuation":{"contents":[group("Last week")]}}});
+        let http = Fake::answering(&[(200, &first.to_string()), (200, &more.to_string())]);
+        let yt = signed_in();
+        let plays = ready(yt.history(&http)).unwrap();
+        assert_eq!(plays.len(), 3);
+        assert!(plays.iter().all(|s| s.video_id == "track" && s.duration == 195));
+        assert_eq!(http.asked().len(), 2);
+        assert_eq!(body(&http.asked()[0])["browseId"], "FEmusic_history");
+        assert_eq!(body(&http.asked()[1])["continuation"], "older");
+        assert!(matches!(ready(yt.history(&Fake::answering(&[(200, "{}")]))), Err(Error::Parse(_))));
+    }
+
     /// The library, likes and the account's name need an account: nothing is asked without one.
     #[test]
     fn personal_calls_need_an_account() {
         let fake = Fake::default();
         let yt = InnerTube::default();
         assert_eq!(ready(yt.library_playlists(&fake)), Err(Error::SignedOut));
+        assert_eq!(ready(yt.history(&fake)), Err(Error::SignedOut));
         assert_eq!(ready(yt.liked_songs(&fake)), Err(Error::SignedOut));
         assert_eq!(ready(yt.like(&fake, "v", true)), Err(Error::SignedOut));
         assert_eq!(ready(yt.account_name(&fake)), Err(Error::SignedOut));
