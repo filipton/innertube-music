@@ -67,7 +67,6 @@ pub(crate) fn wants_visitor(v: &Value) -> bool {
 
 /// Whether an unplayable video's `reason` is YouTube's bot check, which refuses the listener and not the
 /// video. The player is always asked in English.
-#[cfg(feature = "premium")]
 pub(crate) fn bot_check(reason: &str) -> bool {
     reason.contains("not a bot")
 }

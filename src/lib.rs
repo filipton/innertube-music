@@ -88,6 +88,13 @@ pub enum Error<E> {
     Unchanged(String),
 }
 
+impl<E> Error<E> {
+    /// Whether YouTube took the listener for a bot: it plays nothing here signed out, and an account plays on.
+    pub fn bot_check(&self) -> bool {
+        matches!(self, Error::Unplayable(reason) if player::bot_check(reason))
+    }
+}
+
 pub type Result<T, E> = std::result::Result<T, Error<E>>;
 
 enum ArtistView { Full, Releases }

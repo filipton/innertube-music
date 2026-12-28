@@ -562,7 +562,7 @@ fn a_bot_check_signed_out_or_without_account_audio_keeps_its_reason() {
     out.set_visitor(Some("known".into()));
     for (yt, answers) in [(out, vec![(200, BOT_CHECK)]), (lite(), vec![(200, BOT_CHECK), (200, BOT_CHECK)])] {
         let http = Fake::answering(&answers);
-        assert!(matches!(ready(Premium::default().player(&yt, &http, "v")), Err(Error::Unplayable(r)) if player::bot_check(&r)));
+        assert!(matches!(ready(Premium::default().player(&yt, &http, "v")), Err(e) if e.bot_check()));
         assert_eq!(http.asked().len(), answers.len());
     }
 }
