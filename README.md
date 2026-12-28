@@ -16,6 +16,8 @@ For a separate profile, the full release list helps verify the match. If your cl
 header and releases separately, pair `artist_summary` with `artist_releases`. The latter skips
 durations for top songs that the album listing won't show.
 
+An artist's `top_songs` are the songs behind the page's **Show all**, up to about 150.
+
 Use `search_progressive` to show matches from suggestions while the full search runs.
 If the preview shows one artist whose name matches the query exactly, the client also starts
 loading that artist's page and releases. The full search never waits for the preview.

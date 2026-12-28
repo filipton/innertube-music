@@ -186,10 +186,14 @@ macro_rules! video_items {
 }
 
 const ARTIST_FIELDS: &str = reply!("header(musicImmersiveHeaderRenderer(title,thumbnail),musicVisualHeaderRenderer(title,thumbnail,foregroundThumbnail))");
-const QUEUE_FIELDS: &str = reply!(
-    "queueDatas(content(playlistPanelVideoRenderer(videoId,title,lengthText,longBylineText,shortBylineText,badges),",
-    "playlistPanelVideoWrapperRenderer(primaryRenderer(playlistPanelVideoRenderer(videoId,title,lengthText,longBylineText,shortBylineText,badges)))))"
-);
+macro_rules! queue_rows {
+    ($($more:literal)?) => { concat!(
+        "queueDatas(content(playlistPanelVideoRenderer(videoId,title,lengthText,longBylineText,shortBylineText,badges", $($more,)? "),",
+        "playlistPanelVideoWrapperRenderer(primaryRenderer(playlistPanelVideoRenderer(videoId,title,lengthText,longBylineText,shortBylineText,badges", $($more,)? ")))))"
+    ) };
+}
+const QUEUE_FIELDS: &str = reply!(queue_rows!());
+const SONG_LIST_FIELDS: &str = reply!(queue_rows!(",thumbnail(thumbnails(url))"));
 const VIDEO_FIELDS: &str = reply!("onResponseReceivedActions(reloadContinuationItemsCommand(", video_items!(), "),appendContinuationItemsAction(", video_items!(), "))");
 const ALBUM_TARGET: &str = reply!(
     "contents(twoColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(musicResponsiveHeaderRenderer(buttons)))))),",
@@ -229,7 +233,7 @@ const ARTIST_PAGE_FIELDS: &str = reply!(
     "microformat(microformatDataRenderer(urlCanonical)),header(musicImmersiveHeaderRenderer(title,thumbnail,",
     "subscriptionButton(subscribeButtonRenderer(channelId,subscribed))),musicVisualHeaderRenderer(title,thumbnail,foregroundThumbnail,",
     "subscriptionButton(subscribeButtonRenderer(channelId,subscribed)))),contents(singleColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(",
-    "musicShelfRenderer(contents(", rows!(), ")),musicCarouselShelfRenderer(header(musicCarouselShelfBasicHeaderRenderer(",
+    "musicShelfRenderer(bottomEndpoint(browseEndpoint(browseId)),contents(", rows!(), ")),musicCarouselShelfRenderer(header(musicCarouselShelfBasicHeaderRenderer(",
     "moreContentButton(buttonRenderer(navigationEndpoint(browseEndpoint(browseId,params)))))),contents(musicTwoRowItemRenderer(",
     "title(runs(text)),subtitle(runs(text,navigationEndpoint(browseEndpoint(browseId,browseEndpointContextSupportedConfigs(browseEndpointContextMusicConfig(pageType)))))),",
     "thumbnailRenderer(musicThumbnailRenderer(thumbnail(thumbnails(url)))),navigationEndpoint(watchEndpoint(videoId),",
@@ -530,6 +534,7 @@ struct Overview {
     official_channel: bool,
     page: ArtistPage,
     releases: Releases,
+    songs: Option<String>,
     videos: Option<Value>,
 }
 
@@ -541,7 +546,7 @@ enum Releases {
 
 impl Overview {
     fn parse(v: &Value, id: &str) -> Self {
-        Self { official_channel: parse::official_channel(v, id), page: parse::artist(v, id), releases: Releases::Shelves(parse::all_releases(v)), videos: parse::all_videos(v) }
+        Self { official_channel: parse::official_channel(v, id), page: parse::artist(v, id), releases: Releases::Shelves(parse::all_releases(v)), songs: parse::all_songs(v), videos: parse::all_videos(v) }
     }
 }
 
@@ -1461,8 +1466,8 @@ impl InnerTube {
         Ok(parse::artist(&v, id).artist)
     }
 
-    /// Artist `id` (`UC...`) with its albums and singles, top songs and lengths,
-    /// the first releases on its page if the complete lists don't answer,
+    /// Artist `id` (`UC...`) with its albums and singles, the songs behind Show all and lengths,
+    /// the first releases and songs on its page if the complete lists don't answer,
     /// similar artists, description. A channel without top songs (a profile's) lists all its videos
     /// instead, asked for beside them too, then their lengths: YouTube Music's newest, then youtube.com's
     /// older ones; unanswered, the first few its page shows.
@@ -1563,6 +1568,11 @@ impl InnerTube {
     }
 
     async fn artist_songs<H: Http + Sync>(&self, http: &H, songs: &mut Vec<Song>, overview: &Overview) {
+        if let Some(list) = &overview.songs {
+            self.all_songs(http, songs, list).await;
+            parse::by(&overview.page.artist, songs);
+            return;
+        }
         let Some(body) = &overview.videos else {
             self.fill_lengths(http, songs).await;
             return;
@@ -1590,6 +1600,23 @@ impl InnerTube {
             }
         }
         self.fill_lengths(http, songs).await;
+    }
+
+    /// Replaces the page's first few `songs` with all of playlist `list`, or keeps them if it doesn't answer.
+    async fn all_songs<H: Http + Sync>(&self, http: &H, songs: &mut Vec<Song>, list: &str) {
+        let answer = self.masked(WEB_REMIX, http, "music/get_queue", json!({ "playlistId": list }), SONG_LIST_FIELDS).await;
+        let all = answer.map(|v| parse::queue(&v)).unwrap_or_default();
+        if all.is_empty() {
+            self.fill_lengths(http, songs).await;
+            return;
+        }
+        apply_details(songs.iter_mut(), &all);
+        // Only the page's rows carry likes. One the list lacks is another copy of a song it has.
+        let mut shown = std::mem::take(songs);
+        *songs = all.into_iter().map(|s| match shown.iter().position(|t| t.video_id == s.video_id) {
+            Some(i) => shown.swap_remove(i),
+            None => s,
+        }).collect();
     }
 
     /// The videos of `artist` older than `listed` (newest first, as YouTube Music lists them): its
@@ -3162,9 +3189,9 @@ pub(crate) mod tests {
             let fake = Fake::answering(&replies);
             let found = ready(api.search(&fake, "Mahpra")).unwrap();
             assert_eq!(found.artists[0].id, id, "the verified artist of the top song beats unrelated suggestions");
-            let later = Fake::answering(&[(200, "{}"), (200, "{}"), (200, "{}"), (200, &fixture("queue"))]);
+            let later = Fake::answering(&[(200, "{}"), (200, "{}"), (200, "{}"), (200, "{}"), (200, &fixture("queue"))]);
             let (page, videos) = ready(api.artist_with_channel(&later, id)).unwrap();
-            assert_eq!(later.asked().iter().filter(|r| r.url.contains("/get_queue")).count(), 1, "only channel videos need lengths");
+            assert_eq!(later.asked().iter().filter(|r| body(r)["videoIds"].is_array()).count(), 1, "only channel videos need lengths");
             assert_eq!(page.top_songs[0].duration, 276);
             let videos = videos.unwrap();
             assert_eq!(page.artist.name, "Maphra");
