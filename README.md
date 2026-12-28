@@ -30,6 +30,8 @@ artist it names (`relevance`). Other rows YouTube adds are left out, unless no s
 An album's name brings up its tracks, and a song no search lists is looked for on its artist's page.
 Use `find_tracks` to look up many songs by artist and title: one request each while YouTube Music knows the
 song. YouTube refuses an address for a while (403) after a few thousand requests in a few minutes.
+Searches are sent in a visitor's session, opened before the first one, so pass on every answer's
+`Set-Cookie` values. A refused search is asked again in a new session, then through the account.
 For songs and playlists, `search_tracks` skips the album
 search and extra picture requests. It keeps the same song order and artist credits as `search`.
 Signed in, a search still lists what a visitor is given, because YouTube leaves some songs out of an account's

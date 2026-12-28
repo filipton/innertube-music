@@ -49,8 +49,8 @@ impl Request {
     }
 }
 
-/// The status and whole body of an answer, and its `Set-Cookie` values (a signed-in session's rotated
-/// cookies come in them; a client that signs no one in may leave them out). Error statuses are answers
+/// The status and whole body of an answer, and its `Set-Cookie` values (a visitor's session and a
+/// signed-in session's rotated cookies come in them). Error statuses are answers
 /// too, not transport errors.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Response {
@@ -114,18 +114,20 @@ struct Client<'a> {
     signs_in: bool,
     /// Signed in, served as the channel chosen ([`InnerTube::set_channel`]).
     as_channel: bool,
+    /// Sends the visitor's session ([`Guest`]).
+    as_guest: bool,
     /// The fields its answers are to hold (`X-Goog-FieldMask`); None: all of them.
     fields: Option<&'static str>,
 }
 
 /// music.youtube.com's web client (yt-dlp `web_music`): search, browse and the account.
-const WEB_REMIX: Client = Client { name: "WEB_REMIX", version: "1.20260707.12.00", number: "67", host: "music.youtube.com", user_agent: None, extra: &[], signs_in: true, as_channel: true, fields: None };
+const WEB_REMIX: Client = Client { name: "WEB_REMIX", version: "1.20260707.12.00", number: "67", host: "music.youtube.com", user_agent: None, extra: &[], signs_in: true, as_channel: true, as_guest: false, fields: None };
 
 /// youtube.com's web client: only its channel switcher lists the account's channels, all of them.
 /// The `params` of a youtube.com channel's videos tab.
 const VIDEOS_TAB: &str = "EgZ2aWRlb3PyBgQKAjoA";
 
-const WEB: Client = Client { name: "WEB", version: "2.20260707.01.00", number: "1", host: "www.youtube.com", user_agent: None, extra: &[], signs_in: true, as_channel: false, fields: None };
+const WEB: Client = Client { name: "WEB", version: "2.20260707.01.00", number: "1", host: "www.youtube.com", user_agent: None, extra: &[], signs_in: true, as_channel: false, as_guest: false, fields: None };
 
 /// A playlist's id as its changes name it: its browse id without the `VL`.
 fn listed(id: &str) -> &str {
@@ -253,14 +255,24 @@ const PLAYER_FIELDS: &str = "responseContext(visitorData),playabilityStatus(stat
 /// The visionOS builds asked for streams, in order (yt-dlp `visionos` is 1.02; 1.03 and 1.01 are its
 /// siblings that zemer-app found serving whole songs when 0.1 was retired on 2026-10-07).
 const VISIONOS: [Client; 3] = [
-    Client { name: "VISIONOS", version: "1.02", number: "101", host: "www.youtube.com", user_agent: Some(VISIONOS_UA), extra: VISIONOS_DEVICE, signs_in: false, as_channel: false, fields: Some(PLAYER_FIELDS) },
-    Client { name: "VISIONOS", version: "1.03", number: "101", host: "www.youtube.com", user_agent: Some(VISIONOS_UA), extra: VISIONOS_DEVICE, signs_in: false, as_channel: false, fields: Some(PLAYER_FIELDS) },
-    Client { name: "VISIONOS", version: "1.01", number: "101", host: "www.youtube.com", user_agent: Some(VISIONOS_UA), extra: VISIONOS_DEVICE, signs_in: false, as_channel: false, fields: Some(PLAYER_FIELDS) },
+    Client { name: "VISIONOS", version: "1.02", number: "101", host: "www.youtube.com", user_agent: Some(VISIONOS_UA), extra: VISIONOS_DEVICE, signs_in: false, as_channel: false, as_guest: false, fields: Some(PLAYER_FIELDS) },
+    Client { name: "VISIONOS", version: "1.03", number: "101", host: "www.youtube.com", user_agent: Some(VISIONOS_UA), extra: VISIONOS_DEVICE, signs_in: false, as_channel: false, as_guest: false, fields: Some(PLAYER_FIELDS) },
+    Client { name: "VISIONOS", version: "1.01", number: "101", host: "www.youtube.com", user_agent: Some(VISIONOS_UA), extra: VISIONOS_DEVICE, signs_in: false, as_channel: false, as_guest: false, fields: Some(PLAYER_FIELDS) },
 ];
 
 /// Where a youtube.com session's cookies are rotated, and the body it expects.
 const ROTATE_URL: &str = "https://accounts.youtube.com/RotateCookies";
 const ROTATE_BODY: &str = r#"[000,"-0000000000000000000"]"#;
+
+/// A small file of music.youtube.com's that opens a visitor's session: its answer sets the cookies.
+const GUEST_SESSION_URL: &str = "https://music.youtube.com/sw.js_data";
+/// How long a visitor's searches go straight to the account once a new session was refused too.
+const GUEST_REFUSED: Duration = Duration::from_secs(10 * 60);
+
+/// Statuses with which YouTube refuses a visitor.
+fn refused(status: u16) -> bool {
+    matches!(status, 401 | 403 | 429)
+}
 
 /// Statuses with which YouTube refuses a retired client build (400 "Precondition check failed", 404).
 fn retired(status: u16) -> bool {
@@ -282,8 +294,9 @@ fn unix_now() -> u64 {
 
 impl Client<'_> {
     /// The request of `endpoint` with `fields` beside the client's context, as `visitor` if known, signed
-    /// in with `cookies` when given, then served as `channel` (a page id) when named.
-    fn request(&self, endpoint: &str, fields: Value, visitor: Option<&str>, cookies: Option<&Cookies>, channel: Option<&str>) -> Request {
+    /// in with `cookies` when given, then served as `channel` (a page id) when named; else in the visitor's
+    /// session of `guest`.
+    fn request(&self, endpoint: &str, fields: Value, visitor: Option<&str>, cookies: Option<&Cookies>, channel: Option<&str>, guest: Option<&Cookies>) -> Request {
         let origin = format!("https://{}", self.host);
         let user_agent = self.user_agent.or(cookies.map(|_| BROWSER_UA));
         let mut client = json!({ "clientName": self.name, "clientVersion": self.version, "hl": "en" });
@@ -316,6 +329,9 @@ impl Client<'_> {
         }
         if let Some(f) = self.fields {
             headers.push(("X-Goog-FieldMask".into(), f.into()));
+        }
+        if let Some(c) = guest {
+            headers.push(("Cookie".into(), c.header()));
         }
         if let Some(c) = cookies {
             if let Some(a) = auth::authorization(c, &origin, unix_now()) {
@@ -616,9 +632,21 @@ pub struct InnerTube {
     #[cfg(feature = "premium")]
     plays: Mutex<premium::PendingPlays>,
     visitor: Mutex<Visitor>,
+    guest: Mutex<Guest>,
     account: Mutex<Option<Account>>,
     /// The page id of the channel served as; None for the account's own.
     channel: Mutex<Option<String>>,
+}
+
+/// A visitor's session, as a browser that is signed out has one. YouTube refuses searches sent without
+/// it from an address it has seen many of (403, after some seconds) and answers those with it.
+#[derive(Default)]
+struct Guest {
+    cookies: Option<Cookies>,
+    /// Asked for already, answered or not.
+    opened: bool,
+    /// When YouTube last refused a new session too.
+    refused: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -706,7 +734,8 @@ impl InnerTube {
     async fn call_once<H: Http + Sync>(&self, client: &Client<'_>, http: &H, endpoint: &str, fields: Value) -> Result<Value, H::Error> {
         let cookies = self.cookies().filter(|_| client.signs_in);
         let channel = lock(&self.channel).clone().filter(|_| client.as_channel);
-        let r = http.send(client.request(endpoint, fields, self.visitor().as_deref(), cookies.as_ref(), channel.as_deref())).await.map_err(Error::Transport)?;
+        let guest = client.as_guest.then(|| lock(&self.guest).cookies.clone()).flatten();
+        let r = http.send(client.request(endpoint, fields, self.visitor().as_deref(), cookies.as_ref(), channel.as_deref(), guest.as_ref())).await.map_err(Error::Transport)?;
         if cookies.is_some() {
             self.take_set_cookies(&r.set_cookies);
         }
@@ -826,7 +855,8 @@ impl InnerTube {
             if let Some(found) = self.search_preview(http, page).await {
                 let artist = found.preview_artist(query).map(str::to_owned);
                 preview(found);
-                // The same overview can verify a namesake and open the artist.
+                // The same overview can verify a namesake and open the artist, whose full list of
+                // songs takes YouTube as long as the page did.
                 if let Some(id) = artist {
                     if let Ok(overview) = self.remembered_overview(http, &id).await {
                         let (list, listed) = (overview.songs.clone(), Arc::clone(&overview.listed));
@@ -915,6 +945,7 @@ impl InnerTube {
     /// of them is by the name and the artist asked for, [`Self::search_tracks`] looks further, among
     /// videos and uploads too.
     pub async fn find_tracks<H: Http + Sync>(&self, http: &H, query: &str) -> Result<SearchResults, H::Error> {
+        self.ensure_guest(http).await;
         let mut found = parse::search(&self.search_page(http, query, SONGS).await?);
         let wanted = relevance::Query::new(query);
         if !found.songs.iter().any(|s| wanted.names(s)) {
@@ -934,6 +965,7 @@ impl InnerTube {
     /// previous page's): about 20 more in YouTube's order, some perhaps already on an earlier page. Its
     /// `more` holds the token of the page after it, of the same kind, or none at the end.
     pub async fn search_more<H: Http + Sync>(&self, http: &H, token: &str) -> Result<SearchResults, H::Error> {
+        self.ensure_guest(http).await;
         let body = json!({ "continuation": token });
         let (v, marks) = both(self.guest_search(http, body.clone(), SEARCH_MORE_FIELDS), self.account_search(http, body, SEARCH_MORE_FIELDS)).await;
         let v = v?;
@@ -998,6 +1030,7 @@ impl InnerTube {
         let tracks_only = matches!(scope, Search::Tracks);
         let listing = matches!(scope, Search::Listing(_));
         let generation = lock(&self.lookups).generation;
+        self.ensure_guest(http).await;
         let ask = |filter| async move {
             if tracks_only && filter == ALBUMS {
                 return Ok::<_, Error<H::Error>>((SearchResults::default(), std::collections::HashSet::new()));
@@ -1277,14 +1310,61 @@ impl InnerTube {
         self.masked(Client { extra: region.as_slice(), ..WEB_REMIX }, http, endpoint, body, fields).await
     }
 
+    /// Opens a new visitor's session; the old one stays when YouTube gives none.
+    async fn open_guest<H: Http + Sync>(&self, http: &H) {
+        let request = Request { url: GUEST_SESSION_URL.into(), ..Request::default() };
+        // Unanswered, or left by a search typed over, the next search asks.
+        let Ok(answer) = http.send(request).await else { return };
+        let mut cookies = Cookies::default();
+        let given = cookies.merge(&answer.set_cookies);
+        let mut guest = lock(&self.guest);
+        guest.opened = true;
+        if given {
+            guest.cookies = Some(cookies);
+        }
+    }
+
+    /// Before searches, which may go out together: opens the visitor's session when there is none yet.
+    async fn ensure_guest<H: Http + Sync>(&self, http: &H) {
+        let opened = lock(&self.guest).opened;
+        if !opened {
+            self.open_guest(http).await;
+        }
+    }
+
+    /// Whether YouTube lately refused a visitor's searches in a new session too. Each refusal takes it
+    /// seconds, so a signed-in search then goes straight to the account.
+    fn guest_refused(&self) -> bool {
+        lock(&self.guest).refused.is_some_and(|at| at.elapsed() < GUEST_REFUSED)
+    }
+
     /// A search asked as a visitor, signed in too: YouTube leaves songs out of an account's answer that
-    /// it gives everyone else (Pan-Pot's "Sleepless", New Order's "Blue Monday" on 2026-12-28). Refused to
-    /// the visitor, it is asked through the account.
+    /// it gives everyone else (Pan-Pot's "Sleepless", New Order's "Blue Monday" on 2026-12-28). Refused,
+    /// it is asked once more in a new session, then, signed in, through the account.
     async fn guest_search<H: Http + Sync>(&self, http: &H, body: Value, fields: &'static str) -> Result<Value, H::Error> {
         let region = self.country.as_deref().map(|code| ("gl", code));
-        let guest = Client { extra: region.as_slice(), signs_in: false, as_channel: false, ..WEB_REMIX };
-        match self.masked(guest, http, "search", body.clone(), fields).await {
-            Err(Error::Status(401 | 403 | 429)) if self.cookies().is_some() => self.search_request(http, "search", body, fields).await,
+        let guest = Client { extra: region.as_slice(), signs_in: false, as_channel: false, as_guest: true, ..WEB_REMIX };
+        let signed_in = self.cookies().is_some();
+        let lately = self.guest_refused();
+        if signed_in && lately {
+            return self.search_request(http, "search", body, fields).await;
+        }
+        let sent = lock(&self.guest).cookies.clone();
+        let mut answer = self.masked(guest, http, "search", body.clone(), fields).await;
+        if matches!(answer, Err(Error::Status(s)) if refused(s)) && !lately {
+            // A search beside this one may have opened a new session already.
+            if lock(&self.guest).cookies == sent {
+                self.open_guest(http).await;
+            }
+            if lock(&self.guest).cookies != sent {
+                answer = self.masked(guest, http, "search", body.clone(), fields).await;
+                if matches!(answer, Err(Error::Status(s)) if refused(s)) {
+                    lock(&self.guest).refused = Some(Instant::now());
+                }
+            }
+        }
+        match answer {
+            Err(Error::Status(s)) if refused(s) && signed_in => self.search_request(http, "search", body, fields).await,
             answer => answer,
         }
     }
@@ -1293,6 +1373,10 @@ impl InnerTube {
     /// out, or when it fails: the search stands without it.
     async fn account_search<H: Http + Sync>(&self, http: &H, body: Value, fields: &'static str) -> Option<Value> {
         self.cookies()?;
+        if self.guest_refused() {
+            // The search itself is the account's, likes included.
+            return None;
+        }
         self.search_request(http, "search", body, fields).await.ok()
     }
 
@@ -1303,6 +1387,7 @@ impl InnerTube {
 
     /// The artists and profiles a search of `name` finds: those it lists and those its songs credit.
     async fn artists_named<H: Http + Sync>(&self, http: &H, name: &str, channels: bool) -> Result<Vec<Artist>, H::Error> {
+        self.ensure_guest(http).await;
         let Ok([all, listed]) = <[_; 2]>::try_from(join_all(vec![self.search_page(http, name, EVERY_KIND), self.search_page(http, name, ARTISTS)]).await) else { unreachable!("two asked, two answered") };
         let (all, listed) = (all?, listed?);
         let mut profiles = parse::profile_ids(&all);
@@ -2118,7 +2203,11 @@ pub(crate) mod tests {
     impl Http for Fake {
         type Error = ();
 
+        /// A visitor's session is given apart, so a test queues and counts only what it is about.
         fn send(&self, request: Request) -> impl Future<Output = std::result::Result<Response, ()>> + Send {
+            if request.url == GUEST_SESSION_URL {
+                return std::future::ready(Ok(Response::default()));
+            }
             self.asked.lock().unwrap().push(request);
             let answer = self.answers.lock().unwrap().pop().ok_or(());
             std::future::ready(answer)
@@ -2140,7 +2229,7 @@ pub(crate) mod tests {
     }
 
     fn body(r: &Request) -> Value {
-        serde_json::from_str(r.body.as_deref().unwrap()).unwrap()
+        r.body.as_deref().map_or(Value::Null, |b| serde_json::from_str(b).unwrap())
     }
 
     fn ok(name: &str) -> Response {
@@ -2247,6 +2336,131 @@ pub(crate) mod tests {
 
         let http = Sides { visitor: (200, songs_liking(None)), account: (500, String::new()), asked: Mutex::default() };
         assert_eq!(ids(&ready(signed_in().search(&http, "daft punk")).unwrap()), ids(&everyones), "found without the account");
+    }
+
+    /// YouTube refusing searches outside a visitor's session, or any visitor's. Answers a poll later, so
+    /// what goes out together overlaps.
+    struct Gate {
+        /// The sessions handed out, last first; "" is a request that doesn't come back.
+        sessions: Mutex<Vec<&'static str>>,
+        refuses: fn(Option<&str>) -> bool,
+        asked: Mutex<Vec<Request>>,
+    }
+
+    impl Gate {
+        fn new(sessions: &[&'static str], refuses: fn(Option<&str>) -> bool) -> Self {
+            Self { sessions: Mutex::new(sessions.iter().rev().copied().collect()), refuses, asked: Mutex::default() }
+        }
+
+        /// The cookies of the searches asked since the last call, and how many sessions were.
+        fn taken(&self) -> (Vec<Option<String>>, usize) {
+            let asked = std::mem::take(&mut *self.asked.lock().unwrap());
+            let (sessions, rest): (Vec<_>, Vec<_>) = asked.into_iter().partition(|r| r.url == GUEST_SESSION_URL);
+            (rest.iter().filter(|r| r.url.contains("/search?")).map(|r| r.header("Cookie").map(String::from)).collect(), sessions.len())
+        }
+
+        fn run<F: Future>(&self, f: F) -> F::Output {
+            let mut f = std::pin::pin!(f);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            (0..50).find_map(|_| match f.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(v) => Some(v),
+                std::task::Poll::Pending => None,
+            }).expect("a request was left waiting")
+        }
+    }
+
+    impl Http for Gate {
+        type Error = ();
+
+        async fn send(&self, request: Request) -> std::result::Result<Response, ()> {
+            let answer = if request.url == GUEST_SESSION_URL {
+                match self.sessions.lock().unwrap().pop() {
+                    Some("") => Err(()),
+                    session => Ok(status(200, &session.map(|s| format!("YSC={s}; Path=/; Secure")).iter().map(String::as_str).collect::<Vec<_>>())),
+                }
+            } else if !request.url.contains("/search?") {
+                Ok(ok("queue"))
+            } else if request.header("Authorization").is_none() && (self.refuses)(request.header("Cookie")) {
+                Ok(status(403, &[]))
+            } else {
+                Ok(ok("search_songs"))
+            };
+            self.asked.lock().unwrap().push(request);
+            yield_once().await;
+            answer
+        }
+    }
+
+    fn in_session(session: &str, searches: usize) -> Vec<Option<String>> {
+        vec![Some(format!("YSC={session}")); searches]
+    }
+
+    #[test]
+    fn searches_are_sent_in_one_visitors_session() {
+        let http = Gate::new(&["one", "two"], |c| c.is_none());
+        let api = InnerTube::default();
+        http.run(api.search(&http, "daft punk")).unwrap();
+        assert_eq!(http.taken(), (in_session("one", 4), 1), "opened before the first search");
+        http.run(api.search(&http, "daft punk")).unwrap();
+        assert_eq!(http.taken().1, 0, "kept for the next");
+        // The other calls that search open it too.
+        let api = InnerTube::default();
+        http.run(api.find_tracks(&http, "Daft Punk Instant Crush")).unwrap();
+        let (searches, sessions) = http.taken();
+        assert!(sessions == 1 && searches.iter().all(|c| c.as_deref() == Some("YSC=two")), "{searches:?}");
+        let http = Gate::new(&["three"], |c| c.is_none());
+        http.run(InnerTube::default().search_more(&http, "token")).unwrap();
+        assert_eq!(http.taken(), (in_session("three", 1), 1));
+    }
+
+    /// Offline, or typed over while the session was on its way.
+    #[test]
+    fn a_session_that_did_not_come_is_asked_for_again() {
+        let http = Gate::new(&["", "one", "two"], |_| false);
+        let api = InnerTube::default();
+        http.run(api.search(&http, "daft punk")).unwrap();
+        assert_eq!(http.taken(), (vec![None; 4], 1));
+        {
+            let mut left = std::pin::pin!(api.search(&http, "daft"));
+            assert!(left.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+        }
+        assert_eq!(http.taken(), (vec![], 1), "left with its session on its way");
+        http.run(api.search(&http, "daft punk")).unwrap();
+        assert_eq!(http.taken(), (in_session("two", 4), 1));
+    }
+
+    #[test]
+    fn a_refused_search_is_asked_again_in_a_new_session() {
+        let http = Gate::new(&["old", "new", "new", "new", "new"], |c| c != Some("YSC=new"));
+        let api = InnerTube::default();
+        assert!(!http.run(api.search(&http, "daft punk")).unwrap().songs.is_empty());
+        http.taken();
+        http.run(api.search(&http, "daft punk")).unwrap();
+        assert_eq!(http.taken(), (in_session("new", 4), 0));
+        // A renewal that didn't come back says nothing about the next.
+        let http = Gate::new(&["old", "", "", "", "", "new", "new", "new", "new"], |c| c != Some("YSC=new"));
+        let api = InnerTube::default();
+        assert_eq!(http.run(api.search(&http, "daft punk")).unwrap_err(), Error::Status(403));
+        assert!(!http.run(api.search(&http, "daft punk")).unwrap().songs.is_empty());
+    }
+
+    /// Each refusal takes seconds, so the next searches don't wait for one.
+    #[test]
+    fn searches_go_straight_to_the_account_after_a_new_session_was_refused() {
+        let sessions = ["old", "a", "b", "c", "d"];
+        let http = Gate::new(&sessions, |_| true);
+        let api = signed_in();
+        assert!(!http.run(api.search(&http, "daft punk")).unwrap().songs.is_empty());
+        http.taken();
+        assert!(!http.run(api.search(&http, "daft punk")).unwrap().songs.is_empty());
+        let (searches, sessions_asked) = http.taken();
+        assert_eq!((searches.len(), sessions_asked), (4, 0), "each asked once");
+        assert!(searches.iter().all(|c| c.as_ref().is_some_and(|c| c.contains("SAPISID"))));
+        let (http, api) = (Gate::new(&sessions, |_| true), InnerTube::default());
+        assert_eq!(http.run(api.search(&http, "daft punk")).unwrap_err(), Error::Status(403), "signed out");
+        http.taken();
+        assert_eq!(http.run(api.search(&http, "daft punk")).unwrap_err(), Error::Status(403));
+        assert_eq!(http.taken().1, 0, "no new session for each search");
     }
 
     /// YouTube can refuse a visitor's searches from an address: the account's answer is listed then.
@@ -2931,9 +3145,13 @@ pub(crate) mod tests {
 
     impl Http for Holding {
         type Error = ();
-        fn send(&self, _: Request) -> impl Future<Output = std::result::Result<Response, ()>> + Send {
-            *self.asked.lock().unwrap() += 1;
-            let answer = self.answers.lock().unwrap().pop();
+        fn send(&self, request: Request) -> impl Future<Output = std::result::Result<Response, ()>> + Send {
+            let answer = if request.url == GUEST_SESSION_URL {
+                Some(Response::default())
+            } else {
+                *self.asked.lock().unwrap() += 1;
+                self.answers.lock().unwrap().pop()
+            };
             async move {
                 match answer {
                     Some(a) => Ok(a),

@@ -86,7 +86,7 @@ impl Cookies {
             let mut parts = line.split(';');
             let Some((name, value)) = parts.next().and_then(|p| p.split_once('=')) else { continue };
             let (name, value) = (name.trim(), value.trim());
-            let deleted = parts.map(str::trim).any(|a| {
+            let deleted = value.is_empty() || parts.map(str::trim).any(|a| {
                 let a = a.to_ascii_lowercase();
                 a.strip_prefix("max-age=").is_some_and(|n| n.trim().parse::<i64>().is_ok_and(|n| n <= 0)) || (a.starts_with("expires=") && a.contains("1970"))
             });
@@ -163,6 +163,7 @@ mod tests {
         assert!(c.merge(&rotated));
         assert_eq!(c.header(), "SAPISID=s; __Secure-1PSIDTS=new; __Secure-3PSIDCC=cc");
         assert!(!c.merge(&rotated[..2]), "the same values again");
+        assert!(!c.merge(&["VISITOR_INFO1_LIVE=; Domain=.youtube.com; Expires=Tue, 02-Apr-2024 20:14:46 GMT; Path=/".to_string()]), "deleted before it was set");
         assert!(c.merge(&["SAPISID=; expires=Thu, 01-Jan-1970 00:00:01 GMT".to_string()]));
         assert!(!c.signed_in());
     }
