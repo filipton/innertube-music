@@ -268,6 +268,8 @@ fn retired(status: u16) -> bool {
 const SONGS: Option<&str> = Some("EgWKAQIIAWoKEAkQBRAKEAMQBA==");
 const ALBUMS: Option<&str> = Some("EgWKAQIYAWoKEAkQBRAKEAMQBA==");
 const ARTISTS: Option<&str> = Some("EgWKAQIgAWoKEAkQBRAKEAMQBA==");
+/// The artists of a name within a query whose pages are read for its song.
+const NAMED_ARTISTS: usize = 3;
 const EVERY_KIND: Option<&str> = None;
 
 fn unix_now() -> u64 {
@@ -885,7 +887,7 @@ impl InnerTube {
         if !found.songs.iter().any(|s| wanted.names(s)) {
             return self.search_tracks(http, query).await;
         }
-        wanted.arrange(&mut found.songs);
+        wanted.arrange(&mut found.songs, &[]);
         self.fill_lengths(http, &mut found.songs).await;
         Ok(found)
     }
@@ -908,6 +910,52 @@ impl InnerTube {
             found.more.albums = next;
         }
         Ok(found)
+    }
+
+    /// The songs `query` names, found through their artist's page, and the albums they are on: `whole`, the
+    /// artist the whole query names, or one that some of its words do, whose releases then have the other
+    /// words' title. Several requests, for a query no search answers.
+    async fn by_artist<H: Http + Sync>(&self, http: &H, query: &str, whole: Option<Artist>) -> (Vec<Song>, Vec<Album>) {
+        if let Some(artist) = whole {
+            return (self.lookup_artist(http, &artist.id).await.map(|o| o.page.top_songs.clone()).unwrap_or_default(), Vec::new());
+        }
+        let splits = relevance::split(query);
+        let answers = join_all(splits.iter().map(|(name, _)| self.search_page(http, name, ARTISTS)).collect()).await;
+        let mut named: Vec<(Artist, relevance::Query)> = Vec::new();
+        for ((name, title), answer) in splits.iter().zip(answers) {
+            let Some(artist) = answer.ok().and_then(|v| parse::search(&v).artists.into_iter().find(|a| link::same_name(name, &a.name))) else { continue };
+            if named.len() < NAMED_ARTISTS && !named.iter().any(|(a, _)| a.id == artist.id) {
+                named.push((artist, relevance::Query::new(title)));
+            }
+        }
+        let looked = join_all(named.iter().map(|(artist, title)| async move {
+            let Ok(overview) = self.lookup_artist(http, &artist.id).await else { return Default::default() };
+            let songs: Vec<Song> = overview.page.top_songs.iter().filter(|s| title.titles(&s.title)).cloned().collect();
+            let mut albums = overview.page.albums.clone();
+            if songs.is_empty() && !albums.iter().any(|a| title.titles(&a.title)) {
+                self.release_shelves(http, &mut albums, &overview).await;
+            }
+            albums.retain(|a| title.titles(&a.title));
+            albums.truncate(1);
+            (songs, albums)
+        }).collect::<Vec<_>>()).await;
+        // The longest name that led to something is the artist.
+        let Some(at) = looked.iter().position(|(songs, albums): &(Vec<Song>, Vec<Album>)| !songs.is_empty() || !albums.is_empty()) else { return Default::default() };
+        let (mut songs, mut albums) = looked.into_iter().nth(at).unwrap_or_default();
+        // An artist's page leaves out whose releases they are.
+        let artist = &named[at].0;
+        for a in albums.iter_mut().filter(|a| a.artists.is_empty()) {
+            a.artists = vec![ArtistLink { id: artist.id.clone(), name: artist.name.clone() }];
+            a.artist.clone_from(&artist.name);
+        }
+        if let (true, Some(album)) = (songs.is_empty(), albums.first()) {
+            songs = self.album(http, &album.id).await.map(|page| page.songs).unwrap_or_default();
+            songs.retain(|s| named[at].1.titles(&s.title));
+            for s in songs.iter_mut().filter(|s| s.album.is_none()) {
+                s.album = Some(AlbumLink { id: album.id.clone(), name: album.title.clone() });
+            }
+        }
+        (songs, albums)
     }
 
     async fn search_results<H: Http + Sync>(&self, http: &H, query: &str, scope: Search<impl FnOnce(&SearchResults)>) -> Result<SearchResults, H::Error> {
@@ -936,7 +984,7 @@ impl InnerTube {
         let mut albums = std::pin::pin!(ask(ALBUMS));
         let mut artists = std::pin::pin!(ask(ARTISTS));
         let (mut filtered, mut al, mut ar) = (None, None, None);
-        let (all, mut profiles) = std::future::poll_fn(|cx| {
+        let (mut all, mut profiles) = std::future::poll_fn(|cx| {
             let result = all.as_mut().poll(cx);
             advance(tracks.as_mut(), &mut filtered, cx);
             advance(albums.as_mut(), &mut al, cx);
@@ -974,7 +1022,34 @@ impl InnerTube {
                 songs = merged(songs, parse::search(&v).songs, |s| &s.video_id);
             }
         }
-        let answered = wanted.arrange(&mut songs);
+        // Nor then: an artist few listen to is in no answer but the artists', under the name alone.
+        if !songs.iter().any(|s| wanted.nearly(s)) {
+            if ar.is_none() {
+                ar = Some(artists.as_mut().await);
+            }
+            let whole = ar.iter().flatten().flat_map(|(found, _)| &found.artists).find(|a| link::same_name(query, &a.name)).cloned();
+            let (by_name, on) = self.by_artist(http, query, whole).await;
+            songs = merged(by_name, songs, |s| &s.video_id);
+            for a in on.into_iter().filter(|_| !tracks_only) {
+                if !all.albums.iter().any(|b| b.id == a.id) {
+                    all.albums.insert(0, a);
+                }
+            }
+        }
+        // An album is asked for: its songs are, of which a search has only some.
+        if let Some(album) = wanted.album_meant(&songs, &all.albums).filter(|_| !tracks_only) {
+            if al.is_none() {
+                al = Some(albums.as_mut().await);
+            }
+            let listed = al.iter().flatten().flat_map(|(found, _)| &found.albums).cloned().collect::<Vec<_>>();
+            let album = relevance::plain_edition(album, &listed);
+            if let Ok(page) = self.album(http, &album.id).await {
+                let on = AlbumLink { id: album.id.clone(), name: album.title.clone() };
+                let tracks = page.songs.into_iter().map(|s| Song { album: Some(s.album.unwrap_or_else(|| on.clone())), ..s }).collect();
+                songs = merged(tracks, songs, |s| &s.video_id);
+            }
+        }
+        let answered = wanted.arrange(&mut songs, &all.albums);
         let mut playlists = all.playlists;
         if let Some(a) = &answered {
             a.playlists(&mut playlists);
@@ -2304,11 +2379,11 @@ pub(crate) mod tests {
             assert!(search.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
             assert_eq!(self.full.asked().len(), 4);
             let early = preview.take();
-            // Words no song answers are searched once more, a poll later.
-            let result = match search.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
-                std::task::Poll::Ready(found) => found.unwrap(),
-                std::task::Poll::Pending => ready(search).unwrap(),
-            };
+            // Words no song answers are searched the other way round, then for an artist, a poll later each.
+            let result = (0..3).find_map(|_| match search.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(found) => Some(found.unwrap()),
+                std::task::Poll::Pending => None,
+            }).expect("a fake request was left waiting");
             assert!(preview.take().is_none(), "late preview");
             (early, result)
         }
@@ -2712,6 +2787,60 @@ pub(crate) mod tests {
         assert_eq!(found("da funk daft punk", &songs, "{}"), ("Da Funk".into(), 4));
         assert_eq!(found("daft punk da funk", &songs, "{}"), ("Da Funk".into(), 0));
         assert_eq!(found("daft punk da funk", "{}", &songs), ("Da Funk".into(), 1));
+    }
+
+    /// A song in no search is found through its artist's page: among the top songs, or on the release it names.
+    #[test]
+    fn a_song_no_search_answers_is_looked_for_on_its_artists_page() {
+        /// Knows an artist by name alone, and that artist's pages.
+        struct Known(Mutex<Vec<Value>>);
+        impl Http for Known {
+            type Error = ();
+            async fn send(&self, request: Request) -> std::result::Result<Response, ()> {
+                let body = body(&request);
+                self.0.lock().unwrap().push(body.clone());
+                let answer = match (body["query"].as_str(), body["browseId"].as_str()) {
+                    (Some(q), _) if q.eq_ignore_ascii_case("daft punk") && body["params"].as_str() == ARTISTS => fixture("search_artists"),
+                    (None, Some(id)) if id.starts_with("MPREb") => fixture("album").replace("Give Life Back to Music", "TRON: Legacy"),
+                    (None, Some(id)) if id.starts_with("UC") => fixture("artist"),
+                    _ => "{}".into(),
+                };
+                Ok(Response { status: 200, body: answer.into_bytes(), set_cookies: Vec::new() })
+            }
+        }
+        for (query, title) in [("Instant Crush Daft Punk", "Instant Crush (feat. Julian Casablancas)"), ("Daft Punk - TRON Legacy", "TRON: Legacy"), ("Daft Punk", "Instant Crush (feat. Julian Casablancas)")] {
+            let http = Known(Mutex::default());
+            let found = ready(InnerTube::default().find_tracks(&http, query)).unwrap();
+            assert_eq!(found.songs.first().map(|s| s.title.as_str()), Some(title), "{query}");
+            assert!(http.0.lock().unwrap().len() < 20, "{query}");
+        }
+        let http = Known(Mutex::default());
+        let found = ready(InnerTube::default().search(&http, "tron legacy daft punk")).unwrap();
+        assert_eq!((found.songs.len(), found.albums[0].title.as_str()), (1, "TRON: Legacy"));
+        let found = ready(InnerTube::default().search(&Known(Mutex::default()), "daft punk no such song")).unwrap();
+        assert!(found.songs.is_empty() && found.albums.is_empty());
+    }
+
+    /// An album's name brings up its songs in their order, those no search lists too.
+    #[test]
+    fn a_search_for_an_album_lists_its_songs() {
+        struct Shop;
+        impl Http for Shop {
+            type Error = ();
+            async fn send(&self, request: Request) -> std::result::Result<Response, ()> {
+                let body = body(&request);
+                let answer = match (body["query"].is_string(), body["params"].as_str(), body["browseId"].as_str()) {
+                    (true, None, _) => fixture("search_albums"),
+                    (true, params, _) if params == ALBUMS => fixture("search_albums"),
+                    (_, _, Some(id)) if id.starts_with("MPREb") => fixture("album"),
+                    _ => "{}".into(),
+                };
+                Ok(Response { status: 200, body: answer.into_bytes(), set_cookies: Vec::new() })
+            }
+        }
+        let found = ready(InnerTube::default().search(&Shop, "random access memories")).unwrap();
+        assert_eq!(found.songs.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["Give Life Back to Music", "The Game of Love", "Giorgio by Moroder"]);
+        assert_eq!(found.albums[0].title, "Random Access Memories");
     }
 
     #[test]

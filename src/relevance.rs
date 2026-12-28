@@ -20,6 +20,12 @@ const FEW: usize = 5;
 /// How far apart two lengths of one recording may be, in seconds.
 const SAME_LENGTH_S: u32 = 2;
 
+/// A word shorter than this stands for itself alone: "le" is not the start of "LenDawgg".
+const PREFIX: usize = 3;
+
+/// The longest artist name, in words, looked for within a query.
+const NAME: usize = 3;
+
 /// A search's words, compared without case, accents and apostrophes.
 pub(crate) struct Query {
     words: Vec<String>,
@@ -35,6 +41,8 @@ pub(crate) struct Answered {
     /// Their ids, and those of everyone else on the songs.
     named_ids: HashSet<String>,
     artist_ids: HashSet<String>,
+    /// Of these, the first song's.
+    leading_ids: HashSet<String>,
     album_ids: HashSet<String>,
 }
 
@@ -52,6 +60,26 @@ pub(crate) fn asked(query: &str) -> String {
 pub(crate) fn turned(query: &str) -> Vec<String> {
     let words: Vec<&str> = query.split_whitespace().filter(|w| w.contains(char::is_alphanumeric)).collect();
     (1..words.len().min(3)).map(|n| words.len() - n).map(|at| [&words[at..], &words[..at]].concat().join(" ")).collect()
+}
+
+/// The artist and the title `query` may be made of, whichever comes first, the longest names first.
+pub(crate) fn split(query: &str) -> Vec<(String, String)> {
+    let words: Vec<&str> = query.split_whitespace().filter(|w| w.contains(char::is_alphanumeric)).collect();
+    let mut splits = Vec::new();
+    for n in (1..=NAME.min(words.len().saturating_sub(1))).rev() {
+        for (name, title) in [words.split_at(n), { let (title, name) = words.split_at(words.len() - n); (name, title) }] {
+            let split = (name.join(" "), title.join(" "));
+            if [name, title].iter().all(|part| tells(part)) && !splits.contains(&split) {
+                splits.push(split);
+            }
+        }
+    }
+    splits
+}
+
+/// Whether the words say more than how a song is wanted.
+fn tells(part: &[&str]) -> bool {
+    part.iter().flat_map(|w| words(w)).any(|w| !FILLERS.contains(&w.as_str()))
 }
 
 impl Query {
@@ -72,24 +100,36 @@ impl Query {
         self.answered_by(s) && (!s.video || self.says(&words(&s.artist)))
     }
 
+    /// Whether the song answers, give or take a letter or two a word.
+    pub fn nearly(&self, s: &Song) -> bool {
+        Query { words: self.words.clone(), loose: true }.answered_by(s)
+    }
+
     /// [`Query::answered_by`], but for someone else's copy: "Numb (Linkin Park Cover)" is not Linkin Park's.
     pub fn names(&self, s: &Song) -> bool {
         self.answered_by(s) && !self.copy(&s.title)
+    }
+
+    /// Whether every word is in `title`.
+    pub fn titles(&self, title: &str) -> bool {
+        self.within(&words(title))
     }
 
     fn within(&self, text: &[String]) -> bool {
         !self.words.is_empty() && self.words.iter().all(|q| text.iter().any(|w| self.same(q, w)))
     }
 
-    /// Whether `w` is, or starts with, the query's word `q`; scripts without spaces run words together.
+    /// Whether `w` is, or starts with, the query's word `q`, the last of which may be half typed; scripts without spaces run words together.
     fn same(&self, q: &str, w: &str) -> bool {
-        w.starts_with(q) || (!q.is_ascii() && w.contains(q)) || (self.loose && q.chars().count() > 3 && crate::close(q, w))
+        w == q || (w.starts_with(q) && (q.chars().count() >= PREFIX || self.words.last().is_some_and(|last| last == q))) || (!q.is_ascii() && w.contains(q)) || (self.loose && q.chars().count() > 3 && crate::close(q, w))
     }
 
     /// Whether the query says all of `name`'s words.
     fn says(&self, name: &[String]) -> bool {
-        let mut telling = name.iter().filter(|w| !FILLERS.contains(&w.as_str())).peekable();
-        telling.peek().is_some() && telling.all(|w| self.words.iter().any(|q| self.same(q, w)))
+        let telling: Vec<&String> = name.iter().filter(|w| !FILLERS.contains(&w.as_str())).collect();
+        // A letter or two are the start of too many names.
+        let half = |q: &str| telling.len() > 1 || q.chars().count() >= PREFIX;
+        !telling.is_empty() && telling.iter().all(|w| self.words.iter().any(|q| q == *w || (half(q) && self.same(q, w))))
     }
 
     /// Whether the title says it is someone else's copy, unasked for.
@@ -104,13 +144,25 @@ impl Query {
         added.iter().any(|w| TAKES.contains(&w.as_str())) && !added.iter().any(|w| self.words.contains(w))
     }
 
+    /// The album the query names, of YouTube's best `albums`, when its artist has no song called so: its songs
+    /// answer as well as someone's song called like it.
+    pub fn album_meant<'a>(&self, songs: &[Song], albums: &'a [Album]) -> Option<&'a Album> {
+        let named = albums.iter().find(|a| self.says(&words(&parted(&a.title).0)) && self.within(&words(&format!("{} {}", a.title, a.artist))))?;
+        let titled = songs.iter().any(|s| self.answered_by(s) && s.artists.iter().any(|by| named.artists.iter().any(|a| a.id == by.id)));
+        (!titled).then_some(named)
+    }
+
     /// The songs that answer the query first: by title and artist, the song itself before other takes on
     /// it, YouTube Music's before videos and uploads; then those on an album it names, then more by the
     /// artist it names. The others go, and so do repeats of one recording. When no song answers (a mood, a
-    /// line of the lyrics), all stay as YouTube has them, videos last.
-    pub fn arrange(mut self, songs: &mut Vec<Song>) -> Option<Answered> {
+    /// line of the lyrics), all stay as YouTube has them, videos last. `albums` are the unfiltered answer's.
+    pub fn arrange(mut self, songs: &mut Vec<Song>, albums: &[Album]) -> Option<Answered> {
         // An album counts when the query says its name: a long one can hold any words.
-        let answers = |q: &Query, s: &Song| q.answered_by(s) || s.album.as_ref().is_some_and(|a| q.says(&words(&parted(&a.name).0)) && q.within(&words(&format!("{} {} {}", s.title, s.artist, a.name))));
+        let meant = self.album_meant(songs, albums);
+        let on_meant = |s: &Song| meant.is_some_and(|m| s.artists.iter().any(|by| m.artists.iter().any(|a| a.id == by.id))
+            // The unfiltered rows do not say theirs.
+            && s.album.as_ref().is_none_or(|a| words(&parted(&a.name).0) == words(&parted(&m.title).0)));
+        let answers = |q: &Query, s: &Song| q.answered_by(s) || on_meant(s) || s.album.as_ref().is_some_and(|a| q.says(&words(&parted(&a.name).0)) && q.within(&words(&format!("{} {} {}", s.title, s.artist, a.name))));
         if !songs.iter().any(|s| answers(&self, s)) {
             self.loose = true;
             if !songs.iter().any(|s| answers(&self, s)) {
@@ -136,14 +188,20 @@ impl Query {
             named.clear();
             named_ids.clear();
         }
+        // The artist of the album that is asked for is asked for too.
+        if let Some(album) = meant {
+            named.push(words(&album.artist));
+            named_ids.extend(album.artists.iter().map(|a| a.id.clone()));
+        }
         // Many words that few titles hold, with no artist or version among them, may be a mood: the rest stays too.
         let version = self.words.iter().any(|w| TAKES.contains(&w.as_str()) || COPIES.contains(&w.as_str()));
-        let mood = named.is_empty() && !version && self.words.len() > 2 && songs.iter().filter(|s| self.answered_by(s)).count() < FEW;
+        let mood = named.is_empty() && meant.is_none() && !version && self.words.len() > 2 && songs.iter().filter(|s| self.answered_by(s)).count() < FEW;
         // The artist's own song is there: a fan's upload of it, a karaoke version or a tribute is not wanted too.
         let own = |s: &Song| s.artists.iter().any(|a| named_ids.contains(&a.id)) || (s.artists.is_empty() && self.says(&words(&s.artist)));
         let whole = songs.iter().any(|s| !s.video && own(s) && self.answered_by(s));
         let place = |s: &Song| match () {
             _ if whole && !own(s) && (s.video || !self.answered_by(s) || self.copy(&s.title)) => (4, false, s.video),
+            _ if on_meant(s) => (0, false, s.video),
             _ if self.answered_by(s) => (u8::from(self.another_take(&s.title)), !own(s), s.video),
             _ if answers(&self, s) => (2, !own(s), s.video),
             _ if own(s) => (3, false, s.video),
@@ -166,7 +224,8 @@ impl Query {
             return None;
         }
         let album_ids = songs.iter().filter(|s| answers(&self, s)).filter_map(|s| s.album.as_ref()).map(|a| a.id.clone()).collect();
-        Some(Answered { query: self, named, named_ids, artist_ids, album_ids })
+        let leading_ids = songs.first().into_iter().flat_map(|s| &s.artists).map(|a| a.id.clone()).collect();
+        Some(Answered { query: self, named, named_ids, artist_ids, leading_ids, album_ids })
     }
 }
 
@@ -191,12 +250,15 @@ impl Answered {
         let named = |a: &Artist| self.named_ids.contains(&a.id) || crate::close(query, &a.name);
         // Beside the one named, a longer name is another's ("Daft punk discovery1234").
         let place = |a: &Artist| match () {
-            _ if named(a) || (self.named.is_empty() && self.query.within(&words(&a.name))) => 0,
-            _ if self.artist_ids.contains(&a.id) => 1,
-            _ => 2,
+            _ if self.named_ids.contains(&a.id) => 0,
+            // A song's title is many a fan's name too.
+            _ if self.leading_ids.contains(&a.id) => 1,
+            _ if named(a) || (self.named.is_empty() && self.query.within(&words(&a.name))) => 2,
+            _ if self.artist_ids.contains(&a.id) => 3,
+            _ => 4,
         };
         artists.sort_by_key(place);
-        artists.retain(|a| place(a) < 2);
+        artists.retain(|a| place(a) < 4);
     }
 
     /// The playlists called what the query says, or after the artist it names.
@@ -206,6 +268,14 @@ impl Answered {
             self.query.within(&title) || self.named.iter().any(|name| name.iter().all(|w| title.contains(w)))
         });
     }
+}
+
+/// Of `albums`, the edition of `album` that adds the least to its name: the record itself before its
+/// anniversary's.
+pub(crate) fn plain_edition<'a>(album: &'a Album, albums: &'a [Album]) -> &'a Album {
+    let (name, _) = parted(&album.title);
+    albums.iter().chain([album]).filter(|a| words(&parted(&a.title).0) == words(&name) && a.artists.iter().any(|by| album.artists.iter().any(|b| b.id == by.id)))
+        .min_by_key(|a| words(&a.title).len()).unwrap_or(album)
 }
 
 /// `title` without what it adds in brackets or after " - ", and what it adds.
@@ -266,7 +336,7 @@ mod tests {
 
     fn left(query: &str, songs: &[Song]) -> Vec<String> {
         let mut songs = songs.to_vec();
-        Query::new(query).arrange(&mut songs);
+        Query::new(query).arrange(&mut songs, &[]);
         songs.into_iter().map(|s| s.title).collect()
     }
 
@@ -345,7 +415,7 @@ mod tests {
     #[test]
     fn a_title_that_is_also_an_artists_name_keeps_every_song_called_so() {
         let mut songs = vec![song("Goodbye", "Sleepless"), song("Sleepless", "Ada"), song("Sleepless", "Bo"), Song { video: true, ..song("Sleepless (live)", "Cy") }];
-        let found = Query::new("sleepless").arrange(&mut songs).unwrap();
+        let found = Query::new("sleepless").arrange(&mut songs, &[]).unwrap();
         assert_eq!(songs.len(), 4);
         let by = |artist: &str| Album { title: "Sleepless".into(), artist: artist.into(), artists: song("", artist).artists, ..Default::default() };
         let mut albums = vec![by("Sleepless"), by("Ada")];
@@ -356,7 +426,7 @@ mod tests {
     #[test]
     fn beside_an_artist_and_their_albums_tributes_go() {
         let mut songs = vec![song("One More Time", "Daft Punk"), song("Aerodynamic", "Daft Punk"), song("Daft Punk", "Ada")];
-        let found = Query::new("daft punk").arrange(&mut songs).unwrap();
+        let found = Query::new("daft punk").arrange(&mut songs, &[]).unwrap();
         let album = |title: &str, artist: &str| Album { id: title.into(), title: title.into(), artist: artist.into(), artists: song("", artist).artists, ..Default::default() };
         let mut albums = vec![album("The Ultimate Daft Punk", "8-Bit Arcade"), album("Discovery", "Daft Punk")];
         found.albums(&mut albums);
@@ -390,7 +460,7 @@ mod tests {
     fn albums_artists_and_playlists_go_by_the_songs_found() {
         let mut songs = sleepless();
         songs[6].album = Some(AlbumLink { id: "other".into(), name: "The Other".into() });
-        let found = Query::new("Sleepless Pan-Pot").arrange(&mut songs).unwrap();
+        let found = Query::new("Sleepless Pan-Pot").arrange(&mut songs, &[]).unwrap();
         let album = |id: &str, title: &str, artist: &str| Album { id: id.into(), title: title.into(), artist: artist.into(), artists: song("", artist).artists, ..Default::default() };
         let mut albums = vec![album("a", "Forever Reign", "Masicka"), album("b", "Remixes", "Pan-Pot"), album("other", "The Other", "Pan-Pot")];
         found.albums(&mut albums);
@@ -402,5 +472,46 @@ mod tests {
         let mut playlists: Vec<Playlist> = ["Sleepless Nights", "This is Pan-Pot"].map(|t| Playlist { title: t.into(), ..Default::default() }).into();
         found.playlists(&mut playlists);
         assert_eq!(playlists.len(), 1);
+    }
+
+    /// An album's name brings up its songs, not only the songs called like it; a title track keeps leading.
+    #[test]
+    fn the_songs_of_the_album_a_query_names_answer_it() {
+        let by = |s: Song, id: &str| Song { artists: vec![crate::ArtistLink { id: id.into(), name: s.artist.clone() }], ..s };
+        let album = |title: &str, artist: &str, id: &str| Album { id: format!("al-{title}"), title: title.into(), artist: artist.into(), artists: vec![crate::ArtistLink { id: id.into(), name: artist.into() }], ..Default::default() };
+        let titles = |query: &str, mut songs: Vec<Song>, albums: &[Album]| {
+            Query::new(query).arrange(&mut songs, albums);
+            songs.into_iter().map(|s| s.title).collect::<Vec<_>>()
+        };
+        let songs = vec![
+            by(song("Giorgio by Moroder", "Daft Punk"), "dp"),
+            by(song("Random Access Memories", "Somebody"), "x"),
+            by(song("Instant Crush", "Daft Punk"), "dp"),
+            by(song("Another", "Somebody"), "x"),
+        ];
+        let ram = [album("Random Access Memories (Drumless Edition)", "Daft Punk", "dp")];
+        assert_eq!(titles("random access memories", songs.clone(), &ram), ["Giorgio by Moroder", "Instant Crush", "Random Access Memories"]);
+        assert_eq!(titles("random access memories", songs, &[])[0], "Random Access Memories");
+        let songs = vec![by(song("Beat It", "Michael Jackson"), "mj"), by(song("Thriller", "Michael Jackson"), "mj")];
+        assert_eq!(titles("thriller", songs, &[album("Thriller", "Michael Jackson", "mj")])[0], "Thriller");
+    }
+
+    #[test]
+    fn a_query_splits_into_an_artist_and_a_title() {
+        let of = |q: &str| split(q).into_iter().map(|(a, t)| format!("{a}|{t}")).collect::<Vec<_>>();
+        assert_eq!(of("le gronk - derby"), ["le gronk|derby", "gronk derby|le", "le|gronk derby", "derby|le gronk"]);
+        assert_eq!(of("derby"), [""; 0]);
+        assert!(of("Papi Pier by the sea").contains(&"Papi Pier|by the sea".into()));
+        assert!(!of("sleep by the").iter().any(|s| s.starts_with("by the|")), "no artist is called only that");
+    }
+
+    #[test]
+    fn a_short_word_is_not_the_start_of_another() {
+        let mut songs = vec![song("Brady & Gronk", "LenDawgg"), song("trail running", "le gronk")];
+        for s in &mut songs {
+            s.artists = vec![crate::ArtistLink { id: s.artist.clone(), name: s.artist.clone() }];
+        }
+        Query::new("le gronk").arrange(&mut songs, &[]);
+        assert_eq!(songs.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["trail running"]);
     }
 }
