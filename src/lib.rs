@@ -14,6 +14,7 @@ pub mod link;
 pub mod live;
 mod parse;
 mod player;
+mod relevance;
 #[cfg(feature = "premium")]
 mod premium;
 #[cfg(feature = "premium")]
@@ -874,6 +875,21 @@ impl InnerTube {
         self.search_results(http, query, Search::Listing(first)).await
     }
 
+    /// The songs `query` names (an artist and a title), in one request when the songs filter knows them:
+    /// for looking up many songs in a row, as YouTube turns away an address that asks too much. When none
+    /// of them is by the name and the artist asked for, [`Self::search_tracks`] looks further, among
+    /// videos and uploads too.
+    pub async fn find_tracks<H: Http + Sync>(&self, http: &H, query: &str) -> Result<SearchResults, H::Error> {
+        let mut found = parse::search(&self.search_page(http, query, SONGS).await?);
+        let wanted = relevance::Query::new(query);
+        if !found.songs.iter().any(|s| wanted.names(s)) {
+            return self.search_tracks(http, query).await;
+        }
+        wanted.arrange(&mut found.songs);
+        self.fill_lengths(http, &mut found.songs).await;
+        Ok(found)
+    }
+
     /// Songs and playlists only. The artist filter still identifies the channels to credit.
     pub async fn search_tracks<H: Http + Sync>(&self, http: &H, query: &str) -> Result<SearchResults, H::Error> {
         self.search_results(http, query, Search::<fn(&SearchResults)>::Tracks).await
@@ -946,10 +962,23 @@ impl InnerTube {
         let channel_credits: Vec<_> = all.songs.iter().flat_map(|s| &s.artists)
             .filter(|a| !tracks_only && link::same_name(query, &a.name)).cloned().collect();
         profiles.extend(song_profiles);
-        // YouTube Music's songs lead, in the whole search's order; music videos and uploads follow, still found.
+        // What the query names leads, then YouTube Music's songs in the whole search's order.
         let songs_more = s.more.songs;
         let mut songs = merged(all.songs, s.songs, |s| &s.video_id);
-        songs.sort_by_key(|x| x.video);
+        let wanted = relevance::Query::new(query);
+        // YouTube took a rare name for one it knows better, which it does less when the name comes first:
+        // asked once more, the other way round.
+        if !songs.iter().any(|s| wanted.surely(s)) {
+            let turned = relevance::turned(query);
+            for v in join_all(turned.iter().map(|q| self.search_page(http, q, SONGS)).collect()).await.into_iter().flatten() {
+                songs = merged(songs, parse::search(&v).songs, |s| &s.video_id);
+            }
+        }
+        let answered = wanted.arrange(&mut songs);
+        let mut playlists = all.playlists;
+        if let Some(a) = &answered {
+            a.playlists(&mut playlists);
+        }
         let ids = missing_ids(songs.iter().filter(|s| !early_ids.contains(&s.video_id)));
         let details = std::sync::OnceLock::new();
         let lengths = async {
@@ -966,7 +995,7 @@ impl InnerTube {
         let listings = async {
             // Only a song credited to a profile can need the artist filter to resolve its owner.
             if tracks_only && !songs.iter().flat_map(|s| &s.artists).any(|a| profiles.contains(&a.id)) {
-                return Ok(SearchResults { songs, playlists: all.playlists, more: SearchMore { songs: songs_more, albums: None }, ..Default::default() });
+                return Ok(SearchResults { songs, playlists, more: SearchMore { songs: songs_more, albums: None }, ..Default::default() });
             }
             // The unfiltered rows can already name both an artist and a channel.
             // Start those pages now. The complete artist list still decides the match.
@@ -1020,9 +1049,14 @@ impl InnerTube {
             let leading: Vec<String> = songs.first().map(|s| s.artists.iter().map(|a| a.id.clone()).collect()).unwrap_or_default();
             let unlisted = credited.into_iter().filter(|a| !artists.iter().any(|b| b.id == a.id));
             let (mut pictured, mut others): (Vec<Artist>, Vec<Artist>) = unlisted.partition(|a| leading.contains(&a.id) || close(query, &a.name));
+            if let Some(a) = &answered {
+                for list in [&mut artists, &mut pictured, &mut others] {
+                    a.artists(list, query);
+                }
+            }
             // An artist's own channel is the artist to whoever searches: its videos are the artist's.
             let listed = artists.iter().chain(&pictured).chain(&others);
-            let mut found = SearchResults { songs, playlists: all.playlists, more: SearchMore { songs: songs_more, albums: None }, ..Default::default() };
+            let mut found = SearchResults { songs, playlists, more: SearchMore { songs: songs_more, albums: None }, ..Default::default() };
             let alike = link::candidates(listed, &profiles, query, tracks_only.then_some(found.songs.as_slice()));
             // Full pages already supply the pictures of the artists being matched.
             let portraits = pictured.iter().filter(|a| matches!(scope, Search::All(_)) && a.thumbnail.is_none() && !alike.iter().any(|b| b.id == a.id))
@@ -1046,6 +1080,9 @@ impl InnerTube {
                 if !tracks_only {
                     let albums = albums?.0;
                     found.albums = merged(all.albums, albums.albums, |a| &a.id);
+                    if let Some(a) = &answered {
+                        a.albums(&mut found.albums);
+                    }
                     found.more.albums = albums.more.albums;
                 }
                 for list in [&mut artists, &mut pictured, &mut others] {
@@ -1115,7 +1152,7 @@ impl InnerTube {
 
     /// One page of `query`'s search, of the kinds `filter` asks for (all of them unset).
     fn search_page<'a, H: Http + Sync>(&'a self, http: &'a H, query: &str, filter: Option<&str>) -> impl Future<Output = Result<Value, H::Error>> + 'a {
-        let mut body = json!({ "query": query });
+        let mut body = json!({ "query": relevance::asked(query) });
         if let Some(f) = filter {
             body["params"] = f.into();
         }
@@ -1956,12 +1993,12 @@ pub(crate) mod tests {
         let titles = |v: Vec<&str>| v.join(" / ");
         assert_eq!(
             titles(found.songs.iter().map(|s| s.title.as_str()).collect()),
-            "Fragments of Time (feat. Todd Edwards) / Aerodynamic / Alive / Robot Rock (Edit) / Da Funk / Daft Punk — Fresh (Extended)",
-            "the songs, then the upload"
+            "Fragments of Time (feat. Todd Edwards) / Aerodynamic / Alive / Robot Rock (Edit) / Da Funk",
+            "the songs; no fan's upload beside them"
         );
         assert_eq!(found.songs[2].album.as_ref().map(|a| a.name.as_str()), Some("Homework"), "the filtered copy");
-        assert_eq!(titles(found.albums.iter().map(|a| a.title.as_str()).collect()), "Random Access Memories / Daft Punk Is Not Dead Yet / The Answer is Daft Punk");
-        assert_eq!(titles(found.artists.iter().map(|a| a.name.as_str()).collect()), "Daft Punk / The Weeknd / dafter / Pharrell / Endless Stream", "the uploader of a found video last");
+        assert_eq!(titles(found.albums.iter().map(|a| a.title.as_str()).collect()), "Random Access Memories", "none about them");
+        assert_eq!(titles(found.artists.iter().map(|a| a.name.as_str()).collect()), "Daft Punk", "the one named; none only alike");
         assert_eq!(titles(found.playlists.iter().map(|p| p.title.as_str()).collect()), "Daft Punk Underrated Hit Songs");
         let asked = fake.asked();
         let (searches, lengths) = asked.split_at(4);
@@ -1975,7 +2012,7 @@ pub(crate) mod tests {
             assert!(r.header("Cookie").is_none() && r.header("Authorization").is_none(), "signed out");
         }
         assert!(lengths[0].url.contains("/music/get_queue"));
-        assert_eq!(body(&lengths[0])["videoIds"], serde_json::json!(["3rpQTqpFTF4", "52fNscjkST4", "PC_X11CGQu4"]), "the video showing no length, the songs no album");
+        assert_eq!(body(&lengths[0])["videoIds"], serde_json::json!(["3rpQTqpFTF4", "52fNscjkST4"]), "the songs showing no album");
     }
 
     /// A filtered search reads one page of songs and of albums and returns where each goes on; the next
@@ -2267,7 +2304,11 @@ pub(crate) mod tests {
             assert!(search.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
             assert_eq!(self.full.asked().len(), 4);
             let early = preview.take();
-            let result = ready(search).unwrap();
+            // Words no song answers are searched once more, a poll later.
+            let result = match search.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(found) => found.unwrap(),
+                std::task::Poll::Pending => ready(search).unwrap(),
+            };
             assert!(preview.take().is_none(), "late preview");
             (early, result)
         }
@@ -2578,23 +2619,20 @@ pub(crate) mod tests {
         }
     }
 
-    /// A misspelled query finds the artist and the profile its songs credit, with their pictures, after
-    /// YouTube's own artists in its order, and the rest of the songs' artists after them.
+    /// A misspelled query finds the artist and the profile its songs credit, with their pictures, before
+    /// the rest of those songs' artists; YouTube's own list, all others for it, is left out.
     #[test]
     fn a_search_finds_the_artists_its_songs_credit() {
         let pages = [fixture("artist"), fixture("artist_channel")];
         let fake = Fake::answering(&[(200, &fixture("search_typo_all")), (200, &fixture("search_typo_songs")), (200, "{}"), (200, &fixture("search_typo_artists")), (200, &pages[0]), (200, &pages[1]), (200, &fixture("queue"))]);
         let found = ready(InnerTube::default().search(&fake, "Mahpra")).unwrap();
         let artists: Vec<(&str, &str)> = found.artists.iter().map(|a| (a.name.as_str(), a.id.as_str())).collect();
-        assert_eq!(&artists[..2], [("Bring Me The Horizon", "UCGNMi-3h6Tx72EfbW6f2BxQ"), ("Spiritbox", "UC8RF_zYqBLbVXilKjh6sk2g")], "YouTube's own first");
-        assert!(found.artists[0].thumbnail.is_some(), "YouTube's own artists keep their pictures");
-        let listed = found.artists.iter().position(|a| a.id == "UCDRpiXyw9PHsm_YS0wOqRcQ").unwrap();
-        assert_eq!(&artists[listed..listed + 2], [("Maphra", "UCDRpiXyw9PHsm_YS0wOqRcQ"), ("MAPHRA", "UCaUbhZHASlYW9TlrKt1rLYg")], "then the credited ones named as asked");
+        assert_eq!(&artists[..2], [("Maphra", "UCDRpiXyw9PHsm_YS0wOqRcQ"), ("MAPHRA", "UCaUbhZHASlYW9TlrKt1rLYg")]);
+        assert!(!artists.iter().any(|&(name, _)| name == "Bring Me The Horizon"), "not asked for");
         let asked = fake.asked();
         let looked_up: Vec<Value> = asked[4..].iter().map(|r| body(r)["browseId"].clone()).collect();
         assert_eq!(looked_up, [json!("UCDRpiXyw9PHsm_YS0wOqRcQ"), json!("UCaUbhZHASlYW9TlrKt1rLYg"), Value::Null], "the two named alike, whose pages give their pictures, then the queue");
-        assert!(found.artists[listed..listed + 2].iter().all(|a| a.thumbnail.is_some()), "their pages' pictures");
-        assert!(artists.iter().any(|&(name, _)| name == "Faouzia"), "a song's artist is found too");
+        assert!(found.artists[..2].iter().all(|a| a.thumbnail.is_some()), "their pages' pictures");
         let mut ids: Vec<&str> = artists.iter().map(|a| a.1).collect();
         ids.sort();
         ids.dedup();
@@ -2638,7 +2676,7 @@ pub(crate) mod tests {
     #[test]
     fn a_searchs_first_part_comes_before_its_lengths_and_pictures() {
         let pages = [fixture("artist"), fixture("artist_channel")];
-        let fake = Fake::answering(&[(200, &fixture("search_typo_all")), (200, &fixture("search_typo_songs")), (200, &fixture("search_albums")), (200, &fixture("search_typo_artists")), (200, &pages[0]), (200, &pages[1]), (200, &fixture("queue"))]);
+        let fake = Fake::answering(&[(200, &fixture("search_typo_all")), (200, &fixture("search_typo_songs")), (200, &fixture("search_albums").replace("Daft Punk", "Maphra")), (200, &fixture("search_typo_artists")), (200, &pages[0]), (200, &pages[1]), (200, &fixture("queue"))]);
         let mut part = None;
         let found = ready(InnerTube::default().search_in_parts(&fake, "Mahpra", |p| part = Some((p.clone(), fake.asked().len())))).unwrap();
         let (part, asked) = part.unwrap();
@@ -2647,6 +2685,33 @@ pub(crate) mod tests {
         assert_eq!((&part.albums, &part.playlists), (&found.albums, &found.playlists), "its albums and playlists final");
         let ids = |a: &[Artist]| a.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&part.artists), ids(&found.artists), "the same artists, some yet without pictures");
+    }
+
+    /// Songs looked up by name take one request while the songs filter knows them; else the wide search looks.
+    #[test]
+    fn a_song_found_by_name_takes_one_request() {
+        let searches = |f: &Fake| f.asked().iter().filter(|r| r.url.contains("/search?")).count();
+        let fake = Fake::answering(&[(200, &fixture("search_songs"))]);
+        let found = ready(InnerTube::default().find_tracks(&fake, "Daft Punk Da Funk")).unwrap();
+        assert_eq!((found.songs[0].title.as_str(), searches(&fake)), ("Da Funk", 1));
+        let fake = Fake::answering(&[(200, "{}"), (200, &fixture("search_all")), (200, &fixture("search_songs")), (200, &fixture("search_artists")), (200, &fixture("queue"))]);
+        let found = ready(InnerTube::default().find_tracks(&fake, "Daft Punk Fresh")).unwrap();
+        assert_eq!((found.songs[0].title.as_str(), searches(&fake)), ("Daft Punk — Fresh (Extended)", 6), "only a fan's upload, looked for in the other word orders too");
+    }
+
+    /// The song a query names leads whatever the word order, one only the songs filter found too; words
+    /// no song answers are asked again the other way round.
+    #[test]
+    fn what_the_query_names_leads_a_search() {
+        let found = |query: &str, songs: &str, again: &str| {
+            let fake = Fake::answering(&[(200, &fixture("search_all")), (200, songs), (200, &fixture("search_albums")), (200, &fixture("search_artists")), (200, again), (200, &fixture("queue"))]);
+            let found = ready(InnerTube::default().search(&fake, query)).unwrap();
+            (found.songs[0].title.clone(), fake.asked().iter().filter(|r| body(r)["query"] == "da funk daft punk").count())
+        };
+        let songs = fixture("search_songs");
+        assert_eq!(found("da funk daft punk", &songs, "{}"), ("Da Funk".into(), 4));
+        assert_eq!(found("daft punk da funk", &songs, "{}"), ("Da Funk".into(), 0));
+        assert_eq!(found("daft punk da funk", "{}", &songs), ("Da Funk".into(), 1));
     }
 
     #[test]
@@ -2720,11 +2785,11 @@ pub(crate) mod tests {
         let first = answers().into_iter().chain([ok("artist"), ok("artist_channel"), ok("queue")]);
         let fake = Fake::with(first.chain(answers()).chain([ok("queue")]).collect());
         let api = InnerTube::default();
-        let one = ready(api.search(&fake, "mahpr")).unwrap();
+        let one = ready(api.search(&fake, "maphra")).unwrap();
         let two = ready(api.search(&fake, "mahpra")).unwrap();
         let pages = || fake.asked().iter().filter(|r| r.url.contains("/browse?")).count();
         assert_eq!(pages(), 2);
-        assert_eq!(one.songs, two.songs);
+        assert_eq!(one.songs[0], two.songs[0]);
         api.set_channel(Some("different".into()));
         let held = Holding::after(answers().into());
         assert_eq!(held.asked(api.search(&held, "mahpra")), 7);

@@ -22,6 +22,10 @@ loading that artist's page and releases. The full search never waits for the pre
 The artist page reuses track lengths and album links from search results with the same video IDs.
 
 Use `search_listing` to load missing artist pictures on demand with `artist_header`.
+A search lists what answers its words, whatever their order: the song itself, other takes on it, more by the
+artist it names (`relevance`). Other rows YouTube adds are left out, unless no song answers at all.
+Use `find_tracks` to look up many songs by artist and title: one request each while YouTube Music knows the
+song. YouTube refuses an address for a while (403) after a few thousand requests in a few minutes.
 For songs and playlists, `search_tracks` skips the album
 search and extra picture requests. It keeps the same song order and artist credits as `search`.
 

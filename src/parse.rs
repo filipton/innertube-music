@@ -360,12 +360,26 @@ fn song_of(video: &str, title: String, thumbnail: Option<String>, live: bool, li
                 song.album = Some(AlbumLink { id: b.to_string(), name: joined(seg) });
             } else if let Some(s) = seconds(&joined(seg)) {
                 song.duration = s;
-            } else if i == 0 && k == 0 && song.artist.is_empty() {
+            } else if i == 0 && k == 0 && song.artist.is_empty() && !counted(&joined(seg)) {
                 song.artist = joined(seg);
             }
         }
     }
     song
+}
+
+/// A song row's second column without the kind some rows of an unfiltered search open it with: "Video • Ada •
+/// 7M views" and "Ada • 7M views" are both by Ada.
+fn unkinded<'b, 'a>(subtitle: &'b [Run<'a>]) -> &'b [Run<'a>] {
+    match subtitle.first() {
+        Some(r) if r.browse.is_none() && matches!(r.text.trim(), "Song" | "Track" | "Video") => after_first(subtitle),
+        _ => subtitle,
+    }
+}
+
+/// Whether `text` counts something, rather than naming someone.
+fn counted(text: &str) -> bool {
+    song_count(text).is_some() || [" views", " view", " videos", " plays", " play"].iter().any(|unit| text.ends_with(unit))
 }
 
 /// What an item's subtitle says once its kind is left out: an unfiltered search opens it with the kind
@@ -390,7 +404,7 @@ fn list_item(item: &Value, labelled: bool) -> Option<Item> {
     let thumb = item.get("thumbnail").and_then(thumbnail);
     let video = str_at(item, "/playlistItemData/videoId").or_else(|| cols[0].iter().find_map(|r| r.video));
     if let Some(v) = video {
-        let lines: Vec<&[Run]> = cols[1..].iter().enumerate().map(|(i, c)| if labelled && i == 0 { after_first(c) } else { c.as_slice() }).collect();
+        let lines: Vec<&[Run]> = cols[1..].iter().enumerate().map(|(i, c)| if labelled && i == 0 { unkinded(c) } else { c.as_slice() }).collect();
         let set_video_id = str_at(item, "/playlistItemData/playlistSetVideoId").map(str::to_string);
         return Some(Item::Song(Song { video: plays_video(item), liked: liked(item), explicit: explicit(item), set_video_id, ..song_of(v, title, thumb, live(item), &lines) }));
     }
@@ -430,7 +444,6 @@ fn made_by(subtitle: &[Run]) -> Option<String> {
         return None;
     }
     let who = parts.next()?;
-    let counted = |t: &str| song_count(t).is_some() || t.ends_with(" views") || t.ends_with(" view") || t.ends_with(" videos");
     (!who.is_empty() && !counted(&who)).then_some(who)
 }
 
@@ -1336,6 +1349,24 @@ mod tests {
 
     /// An unfiltered answer: the top result's songs are its artist's, no kind label is taken for a name,
     /// a profile is an artist, and podcasts and their episodes are dropped.
+    /// A row of an unfiltered search is by the same artist whether or not it opens with its kind.
+    #[test]
+    fn a_video_row_without_its_kind_keeps_its_artist() {
+        let row = |column: Value| {
+            let item = serde_json::json!({ "playlistItemData": { "videoId": "v" }, "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Party" }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": column } } },
+            ] });
+            let Some(Item::Song(s)) = list_item(&item, true) else { panic!("a song") };
+            (s.artist, s.artists.len(), s.duration)
+        };
+        let ada = serde_json::json!({ "text": "Ada", "navigationEndpoint": { "browseEndpoint": { "browseId": "UCa", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_USER_CHANNEL" } } } } });
+        let (dot, views, length) = (serde_json::json!({ "text": " • " }), serde_json::json!({ "text": "7M views" }), serde_json::json!({ "text": "3:48" }));
+        assert_eq!(row(serde_json::json!([ada, dot, views, dot, length])), ("Ada".into(), 1, 228));
+        assert_eq!(row(serde_json::json!([{ "text": "Video" }, dot, ada, dot, views, dot, length])), ("Ada".into(), 1, 228));
+        assert_eq!(row(serde_json::json!([views, dot, length])), (String::new(), 0, 228), "no count is an artist");
+    }
+
     #[test]
     fn search_every_kind() {
         let found = search(&json("search_all"));
