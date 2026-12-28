@@ -21,7 +21,7 @@ mod premium;
 pub use premium::Premium;
 
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -535,6 +535,8 @@ struct Overview {
     page: ArtistPage,
     releases: Releases,
     songs: Option<String>,
+    /// The songs of the playlist `songs` names, once read.
+    listed: Arc<OnceLock<Vec<Song>>>,
     videos: Option<Value>,
 }
 
@@ -546,7 +548,7 @@ enum Releases {
 
 impl Overview {
     fn parse(v: &Value, id: &str) -> Self {
-        Self { official_channel: parse::official_channel(v, id), page: parse::artist(v, id), releases: Releases::Shelves(parse::all_releases(v)), songs: parse::all_songs(v), videos: parse::all_videos(v) }
+        Self { official_channel: parse::official_channel(v, id), page: parse::artist(v, id), releases: Releases::Shelves(parse::all_releases(v)), songs: parse::all_songs(v), listed: Arc::default(), videos: parse::all_videos(v) }
     }
 }
 
@@ -826,7 +828,12 @@ impl InnerTube {
                 preview(found);
                 // The same overview can verify a namesake and open the artist.
                 if let Some(id) = artist {
-                    let _ = self.artist_summary(http, &id).await;
+                    if let Ok(overview) = self.remembered_overview(http, &id).await {
+                        let (list, listed) = (overview.songs.clone(), Arc::clone(&overview.listed));
+                        // Not held while waiting: the search fills in the lengths of a page only it holds.
+                        drop(overview);
+                        self.listed_songs(http, list.as_deref(), &listed).await;
+                    }
                 }
             }
         });
@@ -1451,10 +1458,17 @@ impl InnerTube {
     /// An artist header for clients that ask for the release list separately.
     /// Keep the overview so the following request can use its shelves.
     pub async fn artist_summary<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Artist, H::Error> {
+        Ok(self.remembered_overview(http, id).await?.page.artist.clone())
+    }
+
+    /// [`Self::direct_overview`], kept for the requests that follow.
+    async fn remembered_overview<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Arc<Overview>, H::Error> {
         let generation = lock(&self.lookups).generation;
         let overview = self.direct_overview(http, id).await?;
         self.remember_overview(&overview, generation);
-        Ok(overview.page.artist.clone())
+        // A search beside this one may have kept its own copy first.
+        let kept = lock(&self.lookups).get(id);
+        Ok(kept.unwrap_or(overview))
     }
 
     /// The artist's name and picture in one request, even on a channel with hundreds of uploads.
@@ -1568,8 +1582,8 @@ impl InnerTube {
     }
 
     async fn artist_songs<H: Http + Sync>(&self, http: &H, songs: &mut Vec<Song>, overview: &Overview) {
-        if let Some(list) = &overview.songs {
-            self.all_songs(http, songs, list).await;
+        if overview.songs.is_some() {
+            self.all_songs(http, songs, overview).await;
             parse::by(&overview.page.artist, songs);
             return;
         }
@@ -1602,20 +1616,31 @@ impl InnerTube {
         self.fill_lengths(http, songs).await;
     }
 
-    /// Replaces the page's first few `songs` with all of playlist `list`, or keeps them if it doesn't answer.
-    async fn all_songs<H: Http + Sync>(&self, http: &H, songs: &mut Vec<Song>, list: &str) {
-        let answer = self.masked(WEB_REMIX, http, "music/get_queue", json!({ "playlistId": list }), SONG_LIST_FIELDS).await;
-        let all = answer.map(|v| parse::queue(&v)).unwrap_or_default();
+    /// The songs of playlist `list`, behind an artist page's Show all, asked once and kept in `listed`;
+    /// empty when there is none or it doesn't answer.
+    async fn listed_songs<'a, H: Http + Sync>(&self, http: &H, list: Option<&str>, listed: &'a OnceLock<Vec<Song>>) -> &'a [Song] {
+        if let (None, Some(list)) = (listed.get(), list) {
+            let answer = self.masked(WEB_REMIX, http, "music/get_queue", json!({ "playlistId": list }), SONG_LIST_FIELDS).await;
+            if let Some(songs) = answer.ok().map(|v| parse::queue(&v)).filter(|s| !s.is_empty()) {
+                let _ = listed.set(songs);
+            }
+        }
+        listed.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// Replaces the page's first few `songs` with all of [`Self::listed_songs`], or keeps them without any.
+    async fn all_songs<H: Http + Sync>(&self, http: &H, songs: &mut Vec<Song>, overview: &Overview) {
+        let all = self.listed_songs(http, overview.songs.as_deref(), &overview.listed).await;
         if all.is_empty() {
             self.fill_lengths(http, songs).await;
             return;
         }
-        apply_details(songs.iter_mut(), &all);
+        apply_details(songs.iter_mut(), all);
         // Only the page's rows carry likes. One the list lacks is another copy of a song it has.
         let mut shown = std::mem::take(songs);
-        *songs = all.into_iter().map(|s| match shown.iter().position(|t| t.video_id == s.video_id) {
+        *songs = all.iter().map(|s| match shown.iter().position(|t| t.video_id == s.video_id) {
             Some(i) => shown.swap_remove(i),
-            None => s,
+            None => s.clone(),
         }).collect();
     }
 
@@ -2520,7 +2545,10 @@ pub(crate) mod tests {
         }
 
         fn run(&self, query: &str) -> (Option<SearchResults>, SearchResults) {
-            let api = InnerTube::default();
+            self.run_with(&InnerTube::default(), query)
+        }
+
+        fn run_with(&self, api: &InnerTube, query: &str) -> (Option<SearchResults>, SearchResults) {
             let preview = std::cell::Cell::new(None);
             let mut search = std::pin::pin!(api.search_progressive(self, query, |p| preview.set(Some(p))));
             assert!(search.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
@@ -2591,6 +2619,26 @@ pub(crate) mod tests {
         assert_eq!(body(&requests[1])["browseId"], artist.id);
         assert_eq!(body(&requests[2])["browseId"], format!("MPAD{}", artist.id));
         assert!(!full.albums.is_empty(), "a slow artist page cannot delay search");
+    }
+
+    /// The artist page an exact search loaded opens with every song and asks for nothing.
+    #[test]
+    fn exact_preview_loads_the_artists_full_list_of_songs() {
+        let mut page: Value = serde_json::from_str(&fixture("artist")).unwrap();
+        let shelves = page.pointer_mut("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents").unwrap();
+        let shelf = shelves.as_array_mut().unwrap().iter_mut().find_map(|s| s.get_mut("musicShelfRenderer")).unwrap();
+        shelf["bottomEndpoint"] = json!({ "browseEndpoint": { "browseId": "VLOLAK5uy_all" } });
+        let http = Progressive::new(&[(200, &fixture("suggestions")), (200, &page.to_string()), (200, &fixture("queue"))]);
+        let api = InnerTube::default();
+        let id = http.run_with(&api, "pink floyd").0.unwrap().artists[0].id.clone();
+        let requests = http.preview.asked();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(body(&requests[2])["playlistId"], "OLAK5uy_all");
+        let all = parse::queue(&serde_json::from_str(&fixture("queue")).unwrap());
+        let later = Fake::with(Vec::new());
+        let opened = ready(api.artist(&later, &id)).unwrap();
+        assert_eq!(opened.top_songs.iter().map(|s| &s.video_id).collect::<Vec<_>>(), all.iter().map(|s| &s.video_id).collect::<Vec<_>>());
+        assert!(!later.asked().iter().any(|r| r.url.contains("/get_queue")));
     }
 
     #[test]

@@ -20,7 +20,8 @@ An artist's `top_songs` are the songs behind the page's **Show all**, up to abou
 
 Use `search_progressive` to show matches from suggestions while the full search runs.
 If the preview shows one artist whose name matches the query exactly, the client also starts
-loading that artist's page and releases. The full search never waits for the preview.
+loading that artist's page, releases and songs. The full search never waits for the preview, and
+what came by then is not asked again when the page is opened.
 The artist page reuses track lengths and album links from search results with the same video IDs.
 
 Use `search_listing` to load missing artist pictures on demand with `artist_header`.
