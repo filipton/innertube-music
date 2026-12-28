@@ -415,6 +415,11 @@ fn merged<T>(ranked: Vec<T>, detailed: Vec<T>, key: impl Fn(&T) -> &str) -> Vec<
     out
 }
 
+/// Whether fewer than half of the ids YouTube `listed` were `kept`.
+fn mostly_dropped<'a>(listed: &std::collections::HashSet<String>, kept: impl Iterator<Item = &'a String>) -> bool {
+    kept.filter(|id| listed.contains(*id)).count() * 2 < listed.len()
+}
+
 /// The artists and profiles `songs` credit, each once, in the songs' order.
 fn credited(songs: &[Song]) -> Vec<Artist> {
     let mut seen = std::collections::HashSet::new();
@@ -1011,7 +1016,8 @@ impl InnerTube {
             .filter(|a| !tracks_only && link::same_name(query, &a.name)).cloned().collect();
         profiles.extend(song_profiles);
         // What the query names leads, then YouTube Music's songs in the whole search's order.
-        let songs_more = s.more.songs;
+        let mut songs_more = s.more.songs;
+        let listed: std::collections::HashSet<String> = s.songs.iter().map(|s| s.video_id.clone()).collect();
         let mut songs = merged(all.songs, s.songs, |s| &s.video_id);
         let wanted = relevance::Query::new(query);
         // YouTube took a rare name for one it knows better, which it does less when the name comes first:
@@ -1050,6 +1056,10 @@ impl InnerTube {
             }
         }
         let answered = wanted.arrange(&mut songs, &all.albums);
+        // Its first page is mostly padding already: the pages after it are nothing else.
+        if mostly_dropped(&listed, songs.iter().map(|s| &s.video_id)) {
+            songs_more = None;
+        }
         let mut playlists = all.playlists;
         if let Some(a) = &answered {
             a.playlists(&mut playlists);
@@ -1154,11 +1164,12 @@ impl InnerTube {
                 let linked = self.linked_channels(&alike, &profiles, &looked);
                 if !tracks_only {
                     let albums = albums?.0;
+                    let listed = albums.albums.iter().map(|a| a.id.clone()).collect();
                     found.albums = merged(all.albums, albums.albums, |a| &a.id);
                     if let Some(a) = &answered {
                         a.albums(&mut found.albums);
                     }
-                    found.more.albums = albums.more.albums;
+                    found.more.albums = albums.more.albums.filter(|_| !mostly_dropped(&listed, found.albums.iter().map(|a| &a.id)));
                 }
                 for list in [&mut artists, &mut pictured, &mut others] {
                     list.retain(|a| !linked.iter().any(|(channel, _)| channel.id == a.id));
@@ -2103,7 +2114,10 @@ pub(crate) mod tests {
         let (all, s, al, ar) = (fixture("search_all"), paged("search_songs"), paged("search_albums"), paged("search_artists"));
         let fake = Fake::answering(&[(200, &all), (200, &s), (200, &al), (200, &ar), (200, &fixture("queue"))]);
         let found = ready(InnerTube::default().search(&fake, "daft punk")).unwrap();
-        assert_eq!(found.more, SearchMore { songs: Some("search_songs-2".into()), albums: Some("search_albums-2".into()) }, "the artists' page is not offered");
+        assert_eq!(found.more, SearchMore { songs: Some("search_songs-2".into()), albums: None }, "the albums are mostly tributes");
+        let fake_daft = Fake::answering(&[(200, &all), (200, &s), (200, &al), (200, &ar), (200, &fixture("queue"))]);
+        let daft = ready(InnerTube::default().search(&fake_daft, "daft")).unwrap();
+        assert_eq!(daft.more, SearchMore { songs: Some("search_songs-2".into()), albums: Some("search_albums-2".into()) }, "the artists' page is not offered");
         let titles: Vec<&str> = found.songs.iter().map(|s| s.title.as_str()).collect();
         assert!(!titles.contains(&"Contact (Drumless Edition)"), "the second page is not read: {titles:?}");
         let asked = fake.asked();
@@ -2819,6 +2833,20 @@ pub(crate) mod tests {
         assert_eq!((found.songs.len(), found.albums[0].title.as_str()), (1, "TRON: Legacy"));
         let found = ready(InnerTube::default().search(&Known(Mutex::default()), "daft punk no such song")).unwrap();
         assert!(found.songs.is_empty() && found.albums.is_empty());
+    }
+
+    /// Where YouTube's first page of songs is mostly padding, the next one is not offered.
+    #[test]
+    fn a_page_of_padding_is_the_last() {
+        let shelf = "/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/1/musicShelfRenderer";
+        let mut songs: Value = serde_json::from_str(&fixture("search_songs")).unwrap();
+        songs.pointer_mut(shelf).unwrap()["continuations"] = serde_json::json!([{ "nextContinuationData": { "continuation": "next" } }]);
+        let more = |query: &str| {
+            let fake = Fake::answering(&[(200, "{}"), (200, &songs.to_string()), (200, "{}"), (200, "{}")]);
+            ready(InnerTube::default().search(&fake, query)).unwrap().more.songs
+        };
+        assert_eq!(more("daft punk").as_deref(), Some("next"));
+        assert_eq!(more("da funk"), None);
     }
 
     /// An album's name brings up its songs in their order, those no search lists too.
