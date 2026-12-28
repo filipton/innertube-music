@@ -325,6 +325,22 @@ impl Client<'_> {
     }
 }
 
+fn search_body(query: &str, filter: Option<&str>) -> Value {
+    let mut body = json!({ "query": relevance::asked(query) });
+    if let Some(f) = filter {
+        body["params"] = f.into();
+    }
+    body
+}
+
+/// Marks those of `songs` as liked that the account's answer to the same search does.
+fn mark_liked(songs: &mut [Song], account: Option<Vec<Song>>) {
+    let liked: std::collections::HashSet<String> = account.into_iter().flatten().filter(|s| s.liked).map(|s| s.video_id).collect();
+    for s in songs.iter_mut().filter(|s| liked.contains(&s.video_id)) {
+        s.liked = true;
+    }
+}
+
 fn missing_details(s: &Song) -> bool {
     s.duration == 0 || (!s.video && s.album.is_none())
 }
@@ -906,8 +922,11 @@ impl InnerTube {
     /// previous page's): about 20 more in YouTube's order, some perhaps already on an earlier page. Its
     /// `more` holds the token of the page after it, of the same kind, or none at the end.
     pub async fn search_more<H: Http + Sync>(&self, http: &H, token: &str) -> Result<SearchResults, H::Error> {
-        let v = self.search_request(http, "search", json!({ "continuation": token }), SEARCH_MORE_FIELDS).await?;
+        let body = json!({ "continuation": token });
+        let (v, marks) = both(self.guest_search(http, body.clone(), SEARCH_MORE_FIELDS), self.account_search(http, body, SEARCH_MORE_FIELDS)).await;
+        let v = v?;
         let mut found = parse::search_more(&v);
+        mark_liked(&mut found.songs, marks.map(|m| parse::search_more(&m).songs));
         let next = parse::search_more_next(&v);
         if !found.songs.is_empty() {
             found.more.songs = next;
@@ -971,9 +990,15 @@ impl InnerTube {
             if tracks_only && filter == ALBUMS {
                 return Ok::<_, Error<H::Error>>((SearchResults::default(), std::collections::HashSet::new()));
             }
-            let v = self.search_page(http, query, filter).await?;
+            let marks = async {
+                // The kinds that list songs: only a song is marked as liked.
+                if filter == EVERY_KIND || filter == SONGS { self.account_search(http, search_body(query, filter), SEARCH_FIELDS).await } else { None }
+            };
+            let (v, marks) = both(self.search_page(http, query, filter), marks).await;
+            let v = v?;
             let profiles = if filter == ALBUMS { Default::default() } else { parse::profile_ids(&v) };
             let mut found = parse::search(&v);
+            mark_liked(&mut found.songs, marks.map(|m| parse::search(&m).songs));
             // One page of each kind: a caller asks the next with `search_more` when it needs it.
             if filter == SONGS {
                 found.more.songs = parse::search_next(&v);
@@ -1024,8 +1049,12 @@ impl InnerTube {
         // asked once more, the other way round.
         if !songs.iter().any(|s| wanted.surely(s)) {
             let turned = relevance::turned(query);
-            for v in join_all(turned.iter().map(|q| self.search_page(http, q, SONGS)).collect()).await.into_iter().flatten() {
-                songs = merged(songs, parse::search(&v).songs, |s| &s.video_id);
+            let asked = turned.iter().map(|q| both(self.search_page(http, q, SONGS), self.account_search(http, search_body(q, SONGS), SEARCH_FIELDS)));
+            for (v, marks) in join_all(asked.collect()).await {
+                let Ok(v) = v else { continue };
+                let mut more = parse::search(&v).songs;
+                mark_liked(&mut more, marks.map(|m| parse::search(&m).songs));
+                songs = merged(songs, more, |s| &s.video_id);
             }
         }
         // Nor then: an artist few listen to is in no answer but the artists', under the name alone.
@@ -1236,13 +1265,28 @@ impl InnerTube {
         self.masked(Client { extra: region.as_slice(), ..WEB_REMIX }, http, endpoint, body, fields).await
     }
 
+    /// A search asked as a visitor, signed in too: YouTube leaves songs out of an account's answer that
+    /// it gives everyone else (Pan-Pot's "Sleepless", New Order's "Blue Monday" on 2026-12-28). Refused to
+    /// the visitor, it is asked through the account.
+    async fn guest_search<H: Http + Sync>(&self, http: &H, body: Value, fields: &'static str) -> Result<Value, H::Error> {
+        let region = self.country.as_deref().map(|code| ("gl", code));
+        let guest = Client { extra: region.as_slice(), signs_in: false, as_channel: false, ..WEB_REMIX };
+        match self.masked(guest, http, "search", body.clone(), fields).await {
+            Err(Error::Status(401 | 403 | 429)) if self.cookies().is_some() => self.search_request(http, "search", body, fields).await,
+            answer => answer,
+        }
+    }
+
+    /// The account's own answer to a search, for what only it says: which songs are liked. None signed
+    /// out, or when it fails: the search stands without it.
+    async fn account_search<H: Http + Sync>(&self, http: &H, body: Value, fields: &'static str) -> Option<Value> {
+        self.cookies()?;
+        self.search_request(http, "search", body, fields).await.ok()
+    }
+
     /// One page of `query`'s search, of the kinds `filter` asks for (all of them unset).
     fn search_page<'a, H: Http + Sync>(&'a self, http: &'a H, query: &str, filter: Option<&str>) -> impl Future<Output = Result<Value, H::Error>> + 'a {
-        let mut body = json!({ "query": relevance::asked(query) });
-        if let Some(f) = filter {
-            body["params"] = f.into();
-        }
-        self.search_request(http, "search", body, SEARCH_FIELDS)
+        self.guest_search(http, search_body(query, filter), SEARCH_FIELDS)
     }
 
     /// The artists and profiles a search of `name` finds: those it lists and those its songs credit.
@@ -2099,6 +2143,68 @@ pub(crate) mod tests {
         }
         assert!(lengths[0].url.contains("/music/get_queue"));
         assert_eq!(body(&lengths[0])["videoIds"], serde_json::json!(["3rpQTqpFTF4", "52fNscjkST4"]), "the songs showing no album");
+    }
+
+    /// Answers searches apart for a visitor and for the account; everything else with the queue.
+    struct Sides {
+        visitor: (u16, String),
+        account: (u16, String),
+        asked: Mutex<Vec<Request>>,
+    }
+
+    impl Http for Sides {
+        type Error = ();
+
+        fn send(&self, request: Request) -> impl Future<Output = std::result::Result<Response, ()>> + Send {
+            let (code, body) = match (request.url.contains("/search?"), request.header("Cookie")) {
+                (true, None) => self.visitor.clone(),
+                (true, Some(_)) => self.account.clone(),
+                _ => (200, fixture("queue")),
+            };
+            self.asked.lock().unwrap().push(request);
+            std::future::ready(Ok(Response { status: code, body: body.into_bytes(), set_cookies: Vec::new() }))
+        }
+    }
+
+    fn songs_liking(id: Option<&str>) -> String {
+        let mut v: Value = serde_json::from_str(&fixture("search_songs")).unwrap();
+        let rows = v.pointer_mut("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/1/musicShelfRenderer/contents").unwrap();
+        for row in rows.as_array_mut().unwrap().iter_mut().map(|r| &mut r["musicResponsiveListItemRenderer"]).filter(|r| r["playlistItemData"]["videoId"].as_str() == id) {
+            row["menu"] = json!({ "menuRenderer": { "topLevelButtons": [{ "likeButtonRenderer": { "likeStatus": "LIKE" } }] } });
+        }
+        v.to_string()
+    }
+
+    /// Signed in, a search lists what a visitor is given, of which YouTube can leave songs out of the
+    /// account's answer; the account's answer only says which are liked, and may fail.
+    #[test]
+    fn a_signed_in_search_lists_a_visitors_answer_with_the_accounts_likes() {
+        let ids = |found: &SearchResults| found.songs.iter().map(|s| s.video_id.clone()).collect::<Vec<_>>();
+        let signed_out = Sides { visitor: (200, songs_liking(None)), account: (500, String::new()), asked: Mutex::default() };
+        let everyones = ready(InnerTube::default().search(&signed_out, "daft punk")).unwrap();
+        assert!(everyones.songs.len() > 1 && everyones.songs.iter().all(|s| !s.liked));
+        let liked = everyones.songs[1].video_id.clone();
+
+        let http = Sides { visitor: (200, songs_liking(None)), account: (200, songs_liking(Some(&liked))), asked: Mutex::default() };
+        let found = ready(signed_in().search(&http, "daft punk")).unwrap();
+        assert_eq!(ids(&found), ids(&everyones));
+        assert_eq!(found.songs.iter().filter(|s| s.liked).map(|s| &s.video_id).collect::<Vec<_>>(), [&liked]);
+        let asked = http.asked.lock().unwrap();
+        let searches = |signed: bool| asked.iter().filter(|r| r.url.contains("/search?") && r.header("Cookie").is_some() == signed).count();
+        assert_eq!((searches(false), searches(true)), (4, 2), "the account is asked only for the kinds with songs");
+
+        let http = Sides { visitor: (200, songs_liking(None)), account: (500, String::new()), asked: Mutex::default() };
+        assert_eq!(ids(&ready(signed_in().search(&http, "daft punk")).unwrap()), ids(&everyones), "found without the account");
+    }
+
+    /// YouTube can refuse a visitor's searches from an address: the account's answer is listed then.
+    #[test]
+    fn a_search_refused_to_a_visitor_goes_through_the_account() {
+        for refusal in [401, 403, 429] {
+            let http = Sides { visitor: (refusal, String::new()), account: (200, songs_liking(None)), asked: Mutex::default() };
+            assert!(!ready(signed_in().search(&http, "daft punk")).unwrap().songs.is_empty(), "{refusal}");
+            assert_eq!(ready(InnerTube::default().search(&http, "daft punk")).unwrap_err(), Error::Status(refusal), "signed out");
+        }
     }
 
     /// A filtered search reads one page of songs and of albums and returns where each goes on; the next
