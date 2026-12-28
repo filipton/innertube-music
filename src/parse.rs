@@ -820,7 +820,7 @@ fn credited_to(mut album: Album, artist: &Artist) -> Album {
 }
 
 /// Gives `songs` without artists of their own `artist`.
-fn by(artist: &Artist, songs: &mut [Song]) {
+pub(crate) fn by(artist: &Artist, songs: &mut [Song]) {
     for s in songs.iter_mut().filter(|s| s.artist.is_empty()) {
         s.artist = artist.name.clone();
         s.artists = vec![ArtistLink { id: artist.id.clone(), name: artist.name.clone() }];
@@ -829,8 +829,7 @@ fn by(artist: &Artist, songs: &mut [Song]) {
 
 /// The playlist behind the Show all of an artist page's songs.
 pub(crate) fn all_songs(v: &Value) -> Option<String> {
-    let shelf = sections(v, ARTIST_SHELVES).find_map(|s| s.get("musicShelfRenderer"))?;
-    str_at(shelf, "/bottomEndpoint/browseEndpoint/browseId")?.strip_prefix("VL").map(String::from)
+    sections(v, ARTIST_SHELVES).find_map(|s| str_at(s, "/musicShelfRenderer/bottomEndpoint/browseEndpoint/browseId")?.strip_prefix("VL")).map(String::from)
 }
 
 /// The `browse` request body for all of a channel's videos, when its page (`v`) has no top songs and
@@ -988,7 +987,7 @@ fn panel_video(item: &Value) -> Option<Song> {
         return None;
     }
     let byline = item.get("longBylineText").or_else(|| item.get("shortBylineText")).map(runs).unwrap_or_default();
-    let (artist, artists) = segments(&byline).find_map(artists_of).unwrap_or_else(|| (joined(&byline), Vec::new()));
+    let (artist, artists) = segments(&byline).find_map(artists_of).unwrap_or_else(|| (segments(&byline).next().map(joined).unwrap_or_default(), Vec::new()));
     let album = segments(&byline).find_map(|seg| {
         let (id, Leads::Album) = seg.iter().find_map(|r| r.browse)? else { return None };
         Some(AlbumLink { id: id.to_string(), name: joined(seg) })

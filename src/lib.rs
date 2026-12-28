@@ -1570,6 +1570,7 @@ impl InnerTube {
     async fn artist_songs<H: Http + Sync>(&self, http: &H, songs: &mut Vec<Song>, overview: &Overview) {
         if let Some(list) = &overview.songs {
             self.all_songs(http, songs, list).await;
+            parse::by(&overview.page.artist, songs);
             return;
         }
         let Some(body) = &overview.videos else {
@@ -1610,7 +1611,7 @@ impl InnerTube {
             return;
         }
         apply_details(songs.iter_mut(), &all);
-        // Only the page's rows carry likes.
+        // Only the page's rows carry likes. One the list lacks is another copy of a song it has.
         let mut shown = std::mem::take(songs);
         *songs = all.into_iter().map(|s| match shown.iter().position(|t| t.video_id == s.video_id) {
             Some(i) => shown.swap_remove(i),
@@ -3188,7 +3189,7 @@ pub(crate) mod tests {
             let fake = Fake::answering(&replies);
             let found = ready(api.search(&fake, "Mahpra")).unwrap();
             assert_eq!(found.artists[0].id, id, "the verified artist of the top song beats unrelated suggestions");
-            let later = Fake::answering(&[(200, "{}"), (200, "{}"), (200, "{}"), (200, &fixture("queue"))]);
+            let later = Fake::answering(&[(200, "{}"), (200, "{}"), (200, "{}"), (200, "{}"), (200, &fixture("queue"))]);
             let (page, videos) = ready(api.artist_with_channel(&later, id)).unwrap();
             assert_eq!(later.asked().iter().filter(|r| body(r)["videoIds"].is_array()).count(), 1, "only channel videos need lengths");
             assert_eq!(page.top_songs[0].duration, 276);
