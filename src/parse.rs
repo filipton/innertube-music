@@ -827,6 +827,12 @@ fn by(artist: &Artist, songs: &mut [Song]) {
     }
 }
 
+/// The playlist behind the Show all of an artist page's songs.
+pub(crate) fn all_songs(v: &Value) -> Option<String> {
+    let shelf = sections(v, ARTIST_SHELVES).find_map(|s| s.get("musicShelfRenderer"))?;
+    str_at(shelf, "/bottomEndpoint/browseEndpoint/browseId")?.strip_prefix("VL").map(String::from)
+}
+
 /// The `browse` request body for all of a channel's videos, when its page (`v`) has no top songs and
 /// shows only the first of its videos, with a More: None for an artist with top songs.
 pub(crate) fn all_videos(v: &Value) -> Option<Value> {
