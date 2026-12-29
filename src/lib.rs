@@ -1852,10 +1852,19 @@ impl InnerTube {
     /// request. A playlist of one page comes whole, without `part`.
     pub async fn playlist_in_parts<H: Http + Sync>(&self, http: &H, id: &str, mut part: impl FnMut(&PlaylistPage)) -> Result<PlaylistPage, H::Error> {
         let (mut page, mut next) = parse::playlist(&self.record(http, id).await?, id);
-        for _ in 1..PLAYLIST_PAGES {
-            let Some(token) = next.take() else { break };
+        // The caller can reconcile offline downloads against the final result.
+        // Never publish an incomplete preview as the complete playlist.
+        if page.songs.is_empty() && page.playlist.title.is_empty() && next.is_none() {
+            return Err(Error::Parse("missing playlist".into()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        while let Some(token) = next.take() {
+            if seen.len() >= PLAYLIST_PAGES - 1 || !seen.insert(token.clone()) {
+                return Err(Error::Parse("unfinished playlist".into()));
+            }
             part(&page);
-            let (more, after) = parse::playlist_more(&self.masked(WEB_REMIX, http, "browse", json!({ "continuation": token }), PLAYLIST_MORE_FIELDS).await?);
+            let response = self.masked(WEB_REMIX, http, "browse", json!({ "continuation": token }), PLAYLIST_MORE_FIELDS).await?;
+            let (more, after) = parse::playlist_more(&response).ok_or_else(|| Error::Parse("missing playlist continuation".into()))?;
             page.songs.extend(more);
             next = after;
         }
@@ -1965,6 +1974,9 @@ impl InnerTube {
         self.account()?;
         if let Some(token) = token {
             let more = self.call(&WEB_REMIX, http, "browse", json!({ "continuation": token })).await?;
+            if more.get("continuationContents").is_none() && more.get("onResponseReceivedActions").is_none() {
+                return Err(Error::Parse("missing library continuation".into()));
+            }
             Ok((parse::library_more(&more), parse::library_next(&more)))
         } else {
             let first = self.browse(http, id).await?;
@@ -3834,6 +3846,15 @@ pub(crate) mod tests {
         let asked = fake.asked();
         assert_eq!((body(&asked[1])["continuation"].as_str(), body(&asked[2])["continuation"].as_str()), (Some("SECOND"), Some("THIRD")));
         assert!(asked[3..].iter().all(|r| !r.url.contains("/browse")), "the last page names no more");
+    }
+
+    #[test]
+    fn a_missing_continuation_is_not_a_shorter_playlist() {
+        let mut first: Value = serde_json::from_str(&fixture("playlist")).unwrap();
+        let rows = first.pointer_mut("/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents/0/musicPlaylistShelfRenderer/contents").unwrap();
+        rows.as_array_mut().unwrap().push(json!({"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"SECOND"}}}}));
+        let fake = Fake::answering(&[(200, &first.to_string()), (200, "{}")]);
+        assert!(matches!(ready(InnerTube::default().playlist(&fake, "VLx")), Err(Error::Parse(_))));
     }
 
     /// A long playlist hands over what came before each next page is asked; one of a single page comes
