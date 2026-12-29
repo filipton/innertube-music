@@ -141,6 +141,10 @@ fn listed(id: &str) -> &str {
     id.strip_prefix("VL").unwrap_or(id)
 }
 
+fn library_tracks(items: Vec<Item>) -> Vec<Song> {
+    items.into_iter().filter_map(|i| if let Item::Song(s) = i { Some(s) } else { None }).collect()
+}
+
 /// The most pages of the home feed asked for, each one request: a signed-in feed runs to about eight.
 pub const HOME_PAGES: usize = 10;
 
@@ -1957,18 +1961,30 @@ impl InnerTube {
         Ok((shelves, filters))
     }
 
-    /// A page of the account's library, signed in only.
-    async fn library<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Vec<Item>, H::Error> {
-        if self.cookies().is_none() {
-            return Err(Error::SignedOut);
+    async fn library_page<H: Http + Sync>(&self, http: &H, id: &str, token: Option<&str>) -> Result<(Vec<Item>, Option<String>), H::Error> {
+        self.account()?;
+        if let Some(token) = token {
+            let more = self.call(&WEB_REMIX, http, "browse", json!({ "continuation": token })).await?;
+            Ok((parse::library_more(&more), parse::library_next(&more)))
+        } else {
+            let first = self.browse(http, id).await?;
+            Ok((parse::library(&first), parse::library_next(&first)))
         }
-        let first = self.browse(http, id).await?;
-        let (mut items, mut next) = (parse::library(&first), parse::library_next(&first));
+    }
+
+    /// One page and its continuation, so opening Songs need not load the entire account.
+    pub async fn library_songs_page<H: Http + Sync>(&self, http: &H, token: Option<&str>) -> Result<(Vec<Song>, Option<String>), H::Error> {
+        let (items, next) = self.library_page(http, "FEmusic_liked_videos", token).await?;
+        Ok((library_tracks(items), next))
+    }
+
+    async fn library<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Vec<Item>, H::Error> {
+        let (mut items, mut next) = self.library_page(http, id, None).await?;
         for _ in 1..LIBRARY_PAGES {
             let Some(token) = next.take() else { break };
-            let more = self.call(&WEB_REMIX, http, "browse", json!({ "continuation": token })).await?;
-            items.extend(parse::library_more(&more));
-            next = parse::library_next(&more);
+            let (more, after) = self.library_page(http, id, Some(&token)).await?;
+            items.extend(more);
+            next = after;
         }
         Ok(items)
     }
@@ -2036,7 +2052,7 @@ impl InnerTube {
     /// The songs in the account's library, without the list's "Shuffle all".
     pub async fn library_songs<H: Http + Sync>(&self, http: &H) -> Result<Vec<Song>, H::Error> {
         let items = self.library(http, "FEmusic_liked_videos").await?;
-        Ok(items.into_iter().filter_map(|i| if let Item::Song(s) = i { Some(s) } else { None }).collect())
+        Ok(library_tracks(items))
     }
 
     /// The songs the account liked, newest first (the first page of its "Liked music").
@@ -2131,6 +2147,16 @@ impl InnerTube {
     pub async fn remove_from_playlist<H: Http + Sync>(&self, http: &H, id: &str, song: &Song) -> Result<(), H::Error> {
         let place = song.set_video_id.as_deref().ok_or_else(|| Error::Parse("the song names no place in the playlist".into()))?;
         self.edit_playlist(http, id, vec![json!({ "action": "ACTION_REMOVE_VIDEO", "setVideoId": place, "removedVideoId": song.video_id })]).await
+    }
+
+    /// Move this occurrence before another, or to the end when there is no successor.
+    pub async fn move_in_playlist<H: Http + Sync>(&self, http: &H, id: &str, song: &Song, before: Option<&Song>) -> Result<(), H::Error> {
+        let place = |row: &Song| row.set_video_id.clone().filter(|s| !s.is_empty()).ok_or_else(|| Error::Parse("the song names no place in the playlist".into()));
+        let mut action = json!({ "action": "ACTION_MOVE_VIDEO_BEFORE", "setVideoId": place(song)? });
+        if let Some(next) = before {
+            action["movedSetVideoIdSuccessor"] = Value::String(place(next)?);
+        }
+        self.edit_playlist(http, id, vec![action]).await
     }
 
     /// Names playlist `id` (`VL...`) `title`.
@@ -4148,6 +4174,23 @@ pub(crate) mod tests {
         assert_eq!(ready(InnerTube::default().create_playlist(&fake, "Mine", &[])), Err(Error::SignedOut));
         assert_eq!(ready(yt.remove_from_playlist(&fake, "VLPL1", &Song::default())), Err(Error::Parse("the song names no place in the playlist".into())));
         assert!(fake.asked().is_empty());
+    }
+
+    #[test]
+    fn moves_use_playlist_occurrences_even_for_the_same_video() {
+        let yt = signed_in();
+        let done = r#"{"status":"STATUS_SUCCEEDED"}"#;
+        let fake = Fake::answering(&[(200, done), (200, done), (200, "{}")]);
+        let row = |place: &str| Song { video_id: "same".into(), set_video_id: Some(place.into()), ..Default::default() };
+        ready(yt.move_in_playlist(&fake, "VLPL1", &row("b"), Some(&row("a")))).unwrap();
+        ready(yt.move_in_playlist(&fake, "VLPL1", &row("a"), None)).unwrap();
+        assert!(ready(yt.move_in_playlist(&fake, "VLPL1", &row("a"), Some(&Song::default()))).is_err());
+        assert!(matches!(ready(yt.move_in_playlist(&fake, "VLPL1", &row("a"), None)), Err(Error::Unchanged(_))));
+        let asked = fake.asked();
+        assert_eq!(asked.len(), 3);
+        assert_eq!(body(&asked[0])["playlistId"], "PL1");
+        assert_eq!(body(&asked[0])["actions"], json!([{"action":"ACTION_MOVE_VIDEO_BEFORE","setVideoId":"b","movedSetVideoIdSuccessor":"a"}]));
+        assert_eq!(body(&asked[1])["actions"], json!([{"action":"ACTION_MOVE_VIDEO_BEFORE","setVideoId":"a"}]));
     }
 
     /// A play goes into the account's history: the web player's stats address, asked with the cookies and
