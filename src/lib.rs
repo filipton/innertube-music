@@ -141,6 +141,10 @@ fn listed(id: &str) -> &str {
     id.strip_prefix("VL").unwrap_or(id)
 }
 
+fn library_tracks(items: Vec<Item>) -> Vec<Song> {
+    items.into_iter().filter_map(|i| if let Item::Song(s) = i { Some(s) } else { None }).collect()
+}
+
 /// The most pages of the home feed asked for, each one request: a signed-in feed runs to about eight.
 pub const HOME_PAGES: usize = 10;
 
@@ -1846,17 +1850,35 @@ impl InnerTube {
     /// [`InnerTube::playlist`], handing `part` the playlist as far as it came each time another page is
     /// asked, so a long playlist can be shown before it all comes: its pages come one after another, each a
     /// request. A playlist of one page comes whole, without `part`.
-    pub async fn playlist_in_parts<H: Http + Sync>(&self, http: &H, id: &str, mut part: impl FnMut(&PlaylistPage)) -> Result<PlaylistPage, H::Error> {
+    pub async fn playlist_in_parts<H: Http + Sync>(&self, http: &H, id: &str, part: impl FnMut(&PlaylistPage)) -> Result<PlaylistPage, H::Error> {
+        let (page, next) = self.playlist_pages(http, id, part).await?;
+        if next.is_some() {
+            return Err(Error::Parse("unfinished playlist".into()));
+        }
+        Ok(page)
+    }
+
+    async fn playlist_pages<H: Http + Sync>(&self, http: &H, id: &str, mut part: impl FnMut(&PlaylistPage)) -> Result<(PlaylistPage, Option<String>), H::Error> {
         let (mut page, mut next) = parse::playlist(&self.record(http, id).await?, id);
+        // The caller can reconcile offline downloads against the final result.
+        // Never publish an incomplete preview as the complete playlist.
+        if page.songs.is_empty() && page.playlist.title.is_empty() && next.is_none() {
+            return Err(Error::Parse("missing playlist".into()));
+        }
+        let mut seen = std::collections::HashSet::new();
         for _ in 1..PLAYLIST_PAGES {
             let Some(token) = next.take() else { break };
+            if !seen.insert(token.clone()) {
+                return Err(Error::Parse("repeated playlist page".into()));
+            }
             part(&page);
-            let (more, after) = parse::playlist_more(&self.masked(WEB_REMIX, http, "browse", json!({ "continuation": token }), PLAYLIST_MORE_FIELDS).await?);
+            let response = self.masked(WEB_REMIX, http, "browse", json!({ "continuation": token }), PLAYLIST_MORE_FIELDS).await?;
+            let (more, after) = parse::playlist_more(&response).ok_or_else(|| Error::Parse("missing playlist continuation".into()))?;
             page.songs.extend(more);
             next = after;
         }
         self.fill_lengths(http, &mut page.songs).await;
-        Ok(page)
+        Ok((page, next))
     }
 
     /// Gives `songs` whose rows show no length (Home's, a mix's, an unfiltered search's, an artist's) theirs, from one `music/get_queue`. Best
@@ -1957,18 +1979,33 @@ impl InnerTube {
         Ok((shelves, filters))
     }
 
-    /// A page of the account's library, signed in only.
-    async fn library<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Vec<Item>, H::Error> {
-        if self.cookies().is_none() {
-            return Err(Error::SignedOut);
+    async fn library_page<H: Http + Sync>(&self, http: &H, id: &str, token: Option<&str>) -> Result<(Vec<Item>, Option<String>), H::Error> {
+        self.account()?;
+        if let Some(token) = token {
+            let more = self.call(&WEB_REMIX, http, "browse", json!({ "continuation": token })).await?;
+            if more.get("continuationContents").is_none() && more.get("onResponseReceivedActions").is_none() {
+                return Err(Error::Parse("missing library continuation".into()));
+            }
+            Ok((parse::library_more(&more), parse::library_next(&more)))
+        } else {
+            let first = self.browse(http, id).await?;
+            Ok((parse::library(&first), parse::library_next(&first)))
         }
-        let first = self.browse(http, id).await?;
-        let (mut items, mut next) = (parse::library(&first), parse::library_next(&first));
+    }
+
+    /// One page and its continuation, so opening Songs need not load the entire account.
+    pub async fn library_songs_page<H: Http + Sync>(&self, http: &H, token: Option<&str>) -> Result<(Vec<Song>, Option<String>), H::Error> {
+        let (items, next) = self.library_page(http, "FEmusic_liked_videos", token).await?;
+        Ok((library_tracks(items), next))
+    }
+
+    async fn library<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Vec<Item>, H::Error> {
+        let (mut items, mut next) = self.library_page(http, id, None).await?;
         for _ in 1..LIBRARY_PAGES {
             let Some(token) = next.take() else { break };
-            let more = self.call(&WEB_REMIX, http, "browse", json!({ "continuation": token })).await?;
-            items.extend(parse::library_more(&more));
-            next = parse::library_next(&more);
+            let (more, after) = self.library_page(http, id, Some(&token)).await?;
+            items.extend(more);
+            next = after;
         }
         Ok(items)
     }
@@ -2036,15 +2073,16 @@ impl InnerTube {
     /// The songs in the account's library, without the list's "Shuffle all".
     pub async fn library_songs<H: Http + Sync>(&self, http: &H) -> Result<Vec<Song>, H::Error> {
         let items = self.library(http, "FEmusic_liked_videos").await?;
-        Ok(items.into_iter().filter_map(|i| if let Item::Song(s) = i { Some(s) } else { None }).collect())
+        Ok(library_tracks(items))
     }
 
-    /// The songs the account liked, newest first (the first page of its "Liked music").
+    /// The newest liked songs, up to [`PLAYLIST_PAGES`] pages. Favorites can show a prefix.
     pub async fn liked_songs<H: Http + Sync>(&self, http: &H) -> Result<Vec<Song>, H::Error> {
         if self.cookies().is_none() {
             return Err(Error::SignedOut);
         }
-        Ok(self.playlist(http, "VLLM").await?.songs)
+        let (page, _) = self.playlist_pages(http, "VLLM", |_| {}).await?;
+        Ok(page.songs)
     }
 
     /// Liked songs, saved albums, subscribed artists and playlists saved from others, fetched concurrently.
@@ -2131,6 +2169,16 @@ impl InnerTube {
     pub async fn remove_from_playlist<H: Http + Sync>(&self, http: &H, id: &str, song: &Song) -> Result<(), H::Error> {
         let place = song.set_video_id.as_deref().ok_or_else(|| Error::Parse("the song names no place in the playlist".into()))?;
         self.edit_playlist(http, id, vec![json!({ "action": "ACTION_REMOVE_VIDEO", "setVideoId": place, "removedVideoId": song.video_id })]).await
+    }
+
+    /// Move this occurrence before another, or to the end when there is no successor.
+    pub async fn move_in_playlist<H: Http + Sync>(&self, http: &H, id: &str, song: &Song, before: Option<&Song>) -> Result<(), H::Error> {
+        let place = |row: &Song| row.set_video_id.clone().filter(|s| !s.is_empty()).ok_or_else(|| Error::Parse("the song names no place in the playlist".into()));
+        let mut action = json!({ "action": "ACTION_MOVE_VIDEO_BEFORE", "setVideoId": place(song)? });
+        if let Some(next) = before {
+            action["movedSetVideoIdSuccessor"] = Value::String(place(next)?);
+        }
+        self.edit_playlist(http, id, vec![action]).await
     }
 
     /// Names playlist `id` (`VL...`) `title`.
@@ -3810,17 +3858,38 @@ pub(crate) mod tests {
         assert!(asked[3..].iter().all(|r| !r.url.contains("/browse")), "the last page names no more");
     }
 
+    #[test]
+    fn a_missing_continuation_is_not_a_shorter_playlist() {
+        let mut first: Value = serde_json::from_str(&fixture("playlist")).unwrap();
+        let rows = first.pointer_mut("/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents/0/musicPlaylistShelfRenderer/contents").unwrap();
+        rows.as_array_mut().unwrap().push(json!({"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"SECOND"}}}}));
+        let fake = Fake::answering(&[(200, &first.to_string()), (200, "{}")]);
+        assert!(matches!(ready(InnerTube::default().playlist(&fake, "VLx")), Err(Error::Parse(_))));
+    }
+
+    // `name`'s songs at `list`, and a next page after them.
+    fn continued(name: &str, list: &str, token: &str) -> Response {
+        let mut v: Value = serde_json::from_str(&fixture(name)).unwrap();
+        let more = json!({ "continuationItemRenderer": { "continuationEndpoint": { "continuationCommand": { "token": token } } } });
+        v.pointer_mut(list).unwrap().as_array_mut().unwrap().push(more);
+        Response { status: 200, body: v.to_string().into_bytes(), set_cookies: Vec::new() }
+    }
+
+    #[test]
+    fn favorites_can_show_a_prefix_but_sync_needs_the_entire_playlist() {
+        let first = continued("playlist", "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents/0/musicPlaylistShelfRenderer/contents", "0");
+        let pages = std::iter::once(first).chain((1..PLAYLIST_PAGES).map(|i| {
+            continued("playlist_more", "/onResponseReceivedActions/0/appendContinuationItemsAction/continuationItems", &i.to_string())
+        })).collect::<Vec<_>>();
+        let liked = ready(signed_in().liked_songs(&Fake::with(pages.clone()))).unwrap();
+        assert_eq!(liked.len(), 3 + 2 * (PLAYLIST_PAGES - 1));
+        assert!(matches!(ready(signed_in().playlist(&Fake::with(pages), "VLLM")), Err(Error::Parse(_))));
+    }
+
     /// A long playlist hands over what came before each next page is asked; one of a single page comes
     /// whole.
     #[test]
     fn a_long_playlist_comes_page_by_page() {
-        // `name`'s songs at `list`, and a next page after them.
-        let continued = |name: &str, list: &str, token: &str| {
-            let mut v: Value = serde_json::from_str(&fixture(name)).unwrap();
-            let more = json!({ "continuationItemRenderer": { "continuationEndpoint": { "continuationCommand": { "token": token } } } });
-            v.pointer_mut(list).unwrap().as_array_mut().unwrap().push(more);
-            Response { status: 200, body: v.to_string().into_bytes(), set_cookies: Vec::new() }
-        };
         let first = continued("playlist", "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents/0/musicPlaylistShelfRenderer/contents", "SECOND");
         let second = continued("playlist_more", "/onResponseReceivedActions/0/appendContinuationItemsAction/continuationItems", "THIRD");
         let fake = Fake::with(vec![first, second, ok("playlist_more")]);
@@ -4148,6 +4217,23 @@ pub(crate) mod tests {
         assert_eq!(ready(InnerTube::default().create_playlist(&fake, "Mine", &[])), Err(Error::SignedOut));
         assert_eq!(ready(yt.remove_from_playlist(&fake, "VLPL1", &Song::default())), Err(Error::Parse("the song names no place in the playlist".into())));
         assert!(fake.asked().is_empty());
+    }
+
+    #[test]
+    fn moves_use_playlist_occurrences_even_for_the_same_video() {
+        let yt = signed_in();
+        let done = r#"{"status":"STATUS_SUCCEEDED"}"#;
+        let fake = Fake::answering(&[(200, done), (200, done), (200, "{}")]);
+        let row = |place: &str| Song { video_id: "same".into(), set_video_id: Some(place.into()), ..Default::default() };
+        ready(yt.move_in_playlist(&fake, "VLPL1", &row("b"), Some(&row("a")))).unwrap();
+        ready(yt.move_in_playlist(&fake, "VLPL1", &row("a"), None)).unwrap();
+        assert!(ready(yt.move_in_playlist(&fake, "VLPL1", &row("a"), Some(&Song::default()))).is_err());
+        assert!(matches!(ready(yt.move_in_playlist(&fake, "VLPL1", &row("a"), None)), Err(Error::Unchanged(_))));
+        let asked = fake.asked();
+        assert_eq!(asked.len(), 3);
+        assert_eq!(body(&asked[0])["playlistId"], "PL1");
+        assert_eq!(body(&asked[0])["actions"], json!([{"action":"ACTION_MOVE_VIDEO_BEFORE","setVideoId":"b","movedSetVideoIdSuccessor":"a"}]));
+        assert_eq!(body(&asked[1])["actions"], json!([{"action":"ACTION_MOVE_VIDEO_BEFORE","setVideoId":"a"}]));
     }
 
     /// A play goes into the account's history: the web player's stats address, asked with the cookies and

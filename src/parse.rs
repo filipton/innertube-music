@@ -939,9 +939,9 @@ pub(crate) fn playlist(v: &Value, id: &str) -> (PlaylistPage, Option<String>) {
 
 /// A playlist's rows after its first page (`browse` of a continuation): their songs, and the token of
 /// the rows after them.
-pub(crate) fn playlist_more(v: &Value) -> (Vec<Song>, Option<String>) {
-    let list = v.pointer("/onResponseReceivedActions/0/appendContinuationItemsAction/continuationItems");
-    (songs(rows(list, false)), more_rows(list))
+pub(crate) fn playlist_more(v: &Value) -> Option<(Vec<Song>, Option<String>)> {
+    let list = v.pointer("/onResponseReceivedActions/0/appendContinuationItemsAction/continuationItems").filter(|v| v.is_array())?;
+    Some((songs(rows(Some(list), false)), more_rows(Some(list))))
 }
 
 /// The watch queue returned by `next`, in playback order.
@@ -1476,7 +1476,7 @@ mod tests {
 
     #[test]
     fn explicit_songs_wear_the_badge() {
-        let (more, _) = playlist_more(&json("playlist_more"));
+        let (more, _) = playlist_more(&json("playlist_more")).unwrap();
         assert!(more[0].explicit && more[1..].iter().all(|s| !s.explicit));
         let found = search(&json("search_typo_songs"));
         assert_eq!(found.songs.iter().filter(|s| s.explicit).count(), 2);
