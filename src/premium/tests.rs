@@ -780,6 +780,19 @@ fn an_outdated_television_script_is_read_again() {
     assert_eq!(http.asked().len(), 9);
 }
 
+/// YouTube Music alone would play one minute: the television's script is read again first.
+#[test]
+fn an_outdated_script_only_the_television_refuses_is_read_again() {
+    let (_, full) = script::program(TV_PLAYER).unwrap();
+    let (web, tv) = (served("web", "4000000", false), served("tv", "4000000", false));
+    let http = Fake::answering(&[(200, &web), (200, NOT_PLAYED), (200, API), (200, TV_PLAYER), (200, &tv), (200, &web), (200, NOT_PLAYED)]);
+    let mut premium = Premium { blocked: Some(Instant::now()), ..Premium::from_cache(11111001, full) };
+    let yt = lite();
+    assert!(ready(premium.player(&yt, &http, "v")).unwrap().format.url.starts_with("https://tv."));
+    assert!(ready(premium.player(&yt, &http, "music only")).unwrap().format.url.starts_with("https://web."));
+    assert_eq!(http.asked().len(), 7);
+}
+
 /// The television's builds come with their names in one text or in a list.
 #[test]
 fn the_television_player_can_list_its_names() {

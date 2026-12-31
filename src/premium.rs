@@ -240,26 +240,29 @@ impl Premium {
         yt.plans()?;
         // Both players take the television's script.
         let mut learned = !self.reads_television() && self.learn_television(http).await;
+        let mut music = self.music_audio(yt, http, video).await;
         loop {
-            let music = self.music_audio(yt, http, video).await;
             if music.as_ref().is_some_and(|s| matches!(s.format.itag, 774 | 141)) {
                 return music;
             }
             let whole = self.television_audio(yt, http, video).await;
-            match (music, whole) {
+            // The saved script may be too old for the television, which refuses one before YouTube Music does.
+            if whole.is_none() && !learned && self.reads_television() {
+                learned = true;
+                if self.learn_television(http).await {
+                    if music.is_none() {
+                        music = self.music_audio(yt, http, video).await;
+                    }
+                    continue;
+                }
+            }
+            return match (music, whole) {
                 (Some(music), Some(mut whole)) => {
                     whole.start = player::Start::of(&whole.format, music.format);
-                    return Some(whole);
+                    Some(whole)
                 }
-                // The saved script may be too old for either player.
-                (None, None) if !learned && self.reads_television() => {
-                    learned = self.learn_television(http).await;
-                    if !learned {
-                        return None;
-                    }
-                }
-                (music, whole) => return whole.or(music),
-            }
+                (music, whole) => whole.or(music),
+            };
         }
     }
 
