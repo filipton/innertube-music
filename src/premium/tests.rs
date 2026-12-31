@@ -263,7 +263,7 @@ fn the_next_song_can_refresh_after_a_failure() {
     let yt = signed_in();
     let mut premium = Premium::default();
     assert_eq!(ready(premium.player(&yt, &http, "v")).unwrap().format.itag, 251);
-    premium.failed = Some(Instant::now() - COOLDOWN);
+    premium.failed.set(Some(Instant::now() - COOLDOWN));
     assert_eq!(ready(premium.player(&yt, &http, "v2")).unwrap().format.itag, 774);
     assert!(premium.cached_player().is_some());
 }
@@ -573,7 +573,7 @@ fn a_bot_check_plays_through_the_account_on_every_plan() {
 #[test]
 fn a_blocked_premium_account_keeps_its_quality() {
     let http = Fake::answering(&[NO_TV, (200, &direct_audio())]);
-    let mut premium = Premium { blocked: Some(Instant::now()), ..Default::default() };
+    let mut premium = Premium { blocked_until: Some(Instant::now() + BLOCKED), ..Default::default() };
     assert_eq!(ready(premium.player(&signed_in(), &http, "v")).unwrap().format.itag, 774);
 }
 
@@ -646,14 +646,14 @@ fn a_video_nobody_is_served_keeps_the_reason() {
         let mut premium = Premium::default();
         assert!(matches!(ready(premium.player(&yt, &http, "v")), Err(Error::Unplayable(_))));
         assert_eq!(http.asked().len(), answers.len());
-        assert!(premium.blocked.is_none());
+        assert!(premium.blocked_until.is_none());
     }
 }
 
 #[test]
 fn the_standard_player_is_used_again_once_it_answers() {
     let http = Fake::answering(&[NO_TV, (200, BOT_CHECK), NO_TV, (200, &fixture("player")), (200, &fixture("player"))]);
-    let mut premium = Premium { blocked: Some(Instant::now()), ..Default::default() };
+    let mut premium = Premium { blocked_until: Some(Instant::now() + BLOCKED), ..Default::default() };
     let yt = lite();
     for id in ["one", "two"] {
         assert_eq!(ready(premium.player(&yt, &http, id)).unwrap().format.itag, 251);
@@ -678,7 +678,7 @@ fn a_refused_account_url_is_resolved_with_a_new_script() {
 fn a_stale_saved_script_is_replaced_while_blocked() {
     let body = encrypted_standard();
     let http = Fake::answering(&[NO_TV, (200, &body), (200, PLAYER), (200, &body)]);
-    let mut premium = Premium { blocked: Some(Instant::now()), ..Premium::from_cache(12345, "broken".into()) };
+    let mut premium = Premium { blocked_until: Some(Instant::now() + BLOCKED), ..Premium::from_cache(12345, "broken".into()) };
     assert_eq!(ready(premium.player(&lite(), &http, "v")).unwrap().format.itag, 251);
     assert_eq!(premium.cached_player().unwrap().0, 24680);
 }
@@ -699,7 +699,7 @@ fn an_unreadable_script_is_not_downloaded_for_every_song() {
             answers.push((200, BOT_CHECK));
         }
         let http = Fake::answering(&answers);
-        let mut premium = Premium { blocked: Some(Instant::now()), ..Default::default() };
+        let mut premium = Premium { blocked_until: Some(Instant::now() + BLOCKED), ..Default::default() };
         let yt = lite();
         for id in ["one", "two"] {
             assert!(ready(premium.player(&yt, &http, id)).is_err());
@@ -749,7 +749,7 @@ fn a_blocked_account_plays_whole_songs_through_the_television() {
     }
     // The prepared script survives a restart, with what has to run before it.
     let (timestamp, program) = premium.cached_player().unwrap();
-    let mut restored = Premium { blocked: Some(Instant::now()), ..Premium::from_cache(timestamp, program.into()) };
+    let mut restored = Premium { blocked_until: Some(Instant::now() + BLOCKED), ..Premium::from_cache(timestamp, program.into()) };
     let http = Fake::answering(&[(200, &web), (200, &tv)]);
     assert!(ready(restored.player(&yt, &http, "three")).unwrap().format.url.ends_with("n=tv-input"));
 }
@@ -759,7 +759,7 @@ fn only_the_same_file_can_start_a_television_song() {
     let (other, tv) = (served("web", "3999999", false), served("tv", "4000000", false));
     for music in [other.as_str(), NOT_PLAYED] {
         let http = Fake::answering(&[(200, API), (200, TV_PLAYER), (200, music), (200, &tv)]);
-        let mut premium = Premium { blocked: Some(Instant::now()), ..Default::default() };
+        let mut premium = Premium { blocked_until: Some(Instant::now() + BLOCKED), ..Default::default() };
         let stream = ready(premium.player(&lite(), &http, "v")).unwrap();
         assert!(stream.format.url.starts_with("https://tv."));
         assert_eq!((stream.start, stream.opens_in), (None, Duration::ZERO));
@@ -772,7 +772,7 @@ fn an_outdated_television_script_is_read_again() {
     let (_, full) = script::program(TV_PLAYER).unwrap();
     let (web, tv) = (served("web", "4000000", false), served("tv", "4000000", false));
     let http = Fake::answering(&[(200, NOT_PLAYED), (200, NOT_PLAYED), (200, API), (200, TV_PLAYER), (200, &web), (200, &tv), (200, NOT_PLAYED), (200, NOT_PLAYED), (200, BOT_CHECK)]);
-    let mut premium = Premium { blocked: Some(Instant::now()), ..Premium::from_cache(11111001, full) };
+    let mut premium = Premium { blocked_until: Some(Instant::now() + BLOCKED), ..Premium::from_cache(11111001, full) };
     let yt = lite();
     assert!(ready(premium.player(&yt, &http, "v")).unwrap().start.is_some());
     assert_eq!(premium.cached_player().unwrap().0, 24680001);
@@ -786,7 +786,7 @@ fn an_outdated_script_only_the_television_refuses_is_read_again() {
     let (_, full) = script::program(TV_PLAYER).unwrap();
     let (web, tv) = (served("web", "4000000", false), served("tv", "4000000", false));
     let http = Fake::answering(&[(200, &web), (200, NOT_PLAYED), (200, API), (200, TV_PLAYER), (200, &tv), (200, &web), (200, NOT_PLAYED)]);
-    let mut premium = Premium { blocked: Some(Instant::now()), ..Premium::from_cache(11111001, full) };
+    let mut premium = Premium { blocked_until: Some(Instant::now() + BLOCKED), ..Premium::from_cache(11111001, full) };
     let yt = lite();
     assert!(ready(premium.player(&yt, &http, "v")).unwrap().format.url.starts_with("https://tv."));
     assert!(ready(premium.player(&yt, &http, "music only")).unwrap().format.url.starts_with("https://web."));
@@ -804,4 +804,144 @@ fn the_television_player_can_list_its_names() {
     }
     // A slot that can never hold the key gives no player.
     assert!(script::program(&TV_PLAYER.replace("%6000", "%600")).is_none());
+}
+
+/// A request takes one poll to answer. Count the HTTP waits separately from the requests.
+fn rounds(premium: &mut Premium, yt: &InnerTube, http: &Fake) -> (Stream, usize) {
+    use std::{future::Future, task::{Context, Poll, Waker}};
+    struct Delayed<'a>(&'a Fake);
+    impl Http for Delayed<'_> {
+        type Error = ();
+        async fn send(&self, request: Request) -> Result<crate::Response, ()> {
+            let response = self.0.send(request).await;
+            crate::tests::yield_once().await;
+            response
+        }
+    }
+    let wire = Delayed(http);
+    let mut resolve = std::pin::pin!(premium.player(yt, &wire, "song"));
+    for waits in 0..15 {
+        if let Poll::Ready(result) = resolve.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return (result.unwrap(), waits);
+        }
+    }
+    panic!("still waiting for the song")
+}
+
+#[test]
+fn the_two_account_players_share_one_wait() {
+    let (web, tv) = (served("web", "4000000", false), served("tv", "4000000", true));
+    let http = Fake::answering(&[(200, BOT_CHECK), (200, API), (200, TV_PLAYER), (200, &web), (200, &tv), (200, &web), (200, &tv)]);
+    let mut premium = Premium::default();
+    let yt = lite();
+    let (first, cold) = rounds(&mut premium, &yt, &http);
+    let (next, warm) = rounds(&mut premium, &yt, &http);
+    assert!(first.start.is_some() && next.start.is_some());
+    assert_eq!(clients(&http), ["101", "-", "-", "67", "7", "67", "7"]);
+    assert_eq!((cold, warm), (4, 1));
+
+    let http = Fake::answering(&[
+        (200, &fixture("accounts_list")), (200, NOT_PLAYED), (200, BOT_CHECK),
+        (200, API), (200, TV_PLAYER), (200, &web), (200, &tv),
+    ]);
+    let (song, cold) = rounds(&mut Premium::default(), &fresh_session(), &http);
+    assert!(song.start.is_some());
+    assert_eq!(cold, 6);
+    assert_eq!(clients(&http), ["1", "67", "101", "-", "-", "67", "7"]);
+}
+
+#[test]
+fn a_reopened_player_uses_the_music_answer_it_already_has() {
+    let (_, program) = script::program(TV_PLAYER).unwrap();
+    let mut premium = Premium::from_cache(24680001, program);
+    let web = served("web", "4000000", false);
+    let tv = served("tv", "4000000", true);
+    let http = Fake::answering(&[(200, &web), (200, BOT_CHECK), (200, &tv)]);
+    let (first, waits) = rounds(&mut premium, &signed_in(), &http);
+    assert_eq!((clients(&http), waits), (vec!["67".to_string(), "101".into(), "7".into()], 3));
+    assert!(first.start.is_some());
+}
+
+#[test]
+fn two_unauthorized_players_check_the_session_before_replacing_the_script() {
+    let (_, program) = script::program(TV_PLAYER).unwrap();
+    for status in [401, 429] {
+        let yt = lite();
+        let http = Fake::answering(&[(200, BOT_CHECK), (401, ""), (401, ""), (401, ""), (status, "")]);
+        let mut premium = Premium::from_cache(24680001, program.clone());
+        let err = ready(premium.player(&yt, &http, "v")).unwrap_err();
+        assert_eq!(matches!(err, Error::SignedOut), status == 401);
+        assert_eq!(yt.cookies().is_some(), status != 401);
+        assert_eq!(clients(&http), ["101", "67", "7", "1", "-"]);
+        assert!(http.asked().last().unwrap().url.ends_with("/RotateCookies"));
+        assert!(premium.cached_player().is_some());
+    }
+}
+
+#[test]
+fn only_a_recent_working_pair_skips_the_standard_player_after_reopening() {
+    let (_, program) = script::program(TV_PLAYER).unwrap();
+    let (web, tv) = (served("web", "4000000", false), served("tv", "4000000", true));
+    let mut premium = Premium::from_cache(24680001, program.clone());
+    premium.resume_pair(Duration::from_secs(3500));
+    let http = Fake::answering(&[(200, &web), (200, &tv)]);
+    let (stream, waits) = rounds(&mut premium, &fresh_session(), &http);
+    assert_eq!(clients(&http), ["67", "7"]);
+    assert_eq!(waits, 1);
+    assert!(stream.start.is_some());
+    assert!(premium.paired_for() <= Duration::from_secs(3500));
+    for left in [Duration::ZERO, Duration::MAX] {
+        let mut premium = Premium::from_cache(24680001, program.clone());
+        premium.resume_pair(left);
+        assert!(!premium.is_blocked());
+    }
+}
+
+#[test]
+fn a_marked_music_prefix_is_never_the_whole_song() {
+    let (_, program) = script::program(TV_PLAYER).unwrap();
+    for separator in [",", "%2C", "%2c"] {
+        let web = served("web", "4000000", false).replace("dur=", &format!("fexp=15{separator}52227522&dur="));
+        let http = Fake::answering(&[(200, BOT_CHECK), (200, &web), (200, NOT_PLAYED), NO_TV]);
+        let mut premium = Premium::from_cache(24680001, program.clone());
+        assert!(ready(premium.player(&lite(), &http, "v")).unwrap_err().bot_check());
+        assert_eq!(clients(&http), ["101", "67", "7", "-"]);
+    }
+}
+
+#[test]
+fn an_expired_session_is_refreshed_once_for_both_players() {
+    let (_, program) = script::program(TV_PLAYER).unwrap();
+    let mut premium = Premium::from_cache(24680001, program);
+    premium.resume_pair(BLOCKED);
+    let response = |status, body: &str| crate::Response { status, body: body.as_bytes().to_vec(), ..Default::default() };
+    let mut rotated = response(200, "");
+    rotated.set_cookies.push("__Secure-1PSIDTS=ts2; Domain=.youtube.com; Secure".into());
+    let http = Fake::with(vec![
+        response(401, ""), response(401, ""), response(401, ""), rotated, response(200, &fixture("accounts_list")),
+        response(200, &served("web", "4000000", false)), response(200, &served("tv", "4000000", true)),
+    ]);
+    let stream = ready(premium.player(&lite(), &http, "v")).unwrap();
+    assert!(stream.start.is_some());
+    assert_eq!(clients(&http), ["67", "7", "1", "-", "1", "67", "7"]);
+    assert!(http.asked()[5..].iter().all(|r| r.header("Cookie").unwrap().contains("TS=ts2")));
+}
+
+#[test]
+#[ignore = "set PLAYER_SCRIPTS to a directory of saved public player scripts"]
+fn saved_players_prepare_and_reopen() {
+    let folder = std::env::var_os("PLAYER_SCRIPTS").unwrap();
+    let mut count = 0;
+    for file in std::fs::read_dir(folder).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_none_or(|s| s != "js") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        let player = Premium::prepare(&source).unwrap_or_else(|| panic!("could not prepare {}", path.display()));
+        assert!(Script::load(&player.program).is_some(), "could not reopen {}", path.display());
+        count += 1;
+    }
+    assert!(count > 0);
+    eprintln!("reopened {count} saved players");
 }

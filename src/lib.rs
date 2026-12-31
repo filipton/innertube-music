@@ -2856,7 +2856,7 @@ pub(crate) mod tests {
         assert_eq!(parse::suggestions(&answer), ["pink floyd", "pink floyd time"]);
     }
 
-    async fn yield_once() {
+    pub(crate) async fn yield_once() {
         let mut pending = true;
         std::future::poll_fn(|cx| {
             if std::mem::take(&mut pending) {

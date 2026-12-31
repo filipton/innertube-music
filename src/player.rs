@@ -17,6 +17,14 @@ pub struct Format {
 }
 
 impl Format {
+    /// YouTube marks URLs served only up to the first minute with experiment 52227522.
+    pub fn capped(&self) -> bool {
+        self.url.split(['?', '&']).filter_map(|p| p.strip_prefix("fexp=")).any(|flags| {
+            flags.split("%2C").flat_map(|f| f.split("%2c")).flat_map(|f| f.split(',')).any(|f| f == "52227522")
+        })
+    }
+
+
     pub(crate) fn audio(f: &Value, url: impl Into<String>) -> Option<Self> {
         let mime = f.get("mimeType")?.as_str()?;
         if !mime.starts_with("audio/") {
