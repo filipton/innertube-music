@@ -3,7 +3,7 @@ mod script;
 #[cfg(test)]
 mod tests;
 
-use crate::{channel_list_request, lock, parse::LiteChannels, player, Client, Error, Format, Http, InnerTube, Request, Stream, WEB, WEB_REMIX};
+use crate::{channel_list_request, lock, parse::LiteChannels, player, Client, Error, Format, Http, InnerTube, Request, Stream, TV, WEB, WEB_REMIX};
 use script::Script;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -22,6 +22,8 @@ pub struct Premium {
     blocked: Option<Instant>,
     /// When a downloaded player script last turned out to be of no use.
     unreadable: Option<Instant>,
+    /// When the television's player script was last downloaded.
+    television: Option<Instant>,
     mask_rejected: bool,
     backups: VecDeque<(String, Backup)>,
     /// The URLs [Self::account] gave last: a refused one means a new player script.
@@ -91,6 +93,15 @@ const MUSIC_FIELDS: &str = concat!(
     "responseContext(visitorData),playabilityStatus(status),playbackTracking(videostatsPlaybackUrl(baseUrl)),",
     "streamingData(adaptiveFormats(itag,url,signatureCipher,mimeType,bitrate,contentLength),expiresInSeconds)"
 );
+/// [MUSIC_FIELDS] of the television player, with what its URLs wait for ([player::opens_in]).
+const TV_FIELDS: &str = concat!(
+    "responseContext(visitorData),playabilityStatus(status),adPlacements,adSlots,",
+    "streamingData(adaptiveFormats(itag,url,signatureCipher,mimeType,bitrate,contentLength),expiresInSeconds)"
+);
+/// The builds of a player's script. The television player takes only its own, whose timestamp ends in 001.
+const WEB_SCRIPT: &str = "player_es6";
+const TV_SCRIPT: &str = "player_es6_tcl";
+const TV_TIMESTAMP: u32 = 1_000_000;
 const MAX_CACHE: usize = 512 * 1024;
 const MAX_SOURCE: usize = 4 * 1024 * 1024;
 const COOLDOWN: Duration = Duration::from_secs(15 * 60);
@@ -223,9 +234,71 @@ impl Premium {
         Some(stream)
     }
 
+    /// YouTube Music serves a Premium account whole songs, and any other only their first
+    /// minute; the television player serves everyone the whole song, but only a few seconds later.
     async fn account_audio<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> Option<Stream> {
         yt.plans()?;
-        let mut answer = self.request(yt, http, video).await?;
+        // Both players take the television's script.
+        let mut learned = !self.reads_television() && self.learn_television(http).await;
+        loop {
+            let music = self.music_audio(yt, http, video).await;
+            if music.as_ref().is_some_and(|s| matches!(s.format.itag, 774 | 141)) {
+                return music;
+            }
+            let whole = self.television_audio(yt, http, video).await;
+            match (music, whole) {
+                (Some(music), Some(mut whole)) => {
+                    whole.start = player::Start::of(&whole.format, music.format);
+                    return Some(whole);
+                }
+                // The saved script may be too old for either player.
+                (None, None) if !learned && self.reads_television() => {
+                    learned = self.learn_television(http).await;
+                    if !learned {
+                        return None;
+                    }
+                }
+                (music, whole) => return whole.or(music),
+            }
+        }
+    }
+
+    fn reads_television(&self) -> bool {
+        self.saved.as_ref().is_some_and(|p| p.timestamp >= TV_TIMESTAMP)
+    }
+
+    /// Keeps the script saved before when the new one is of no use.
+    async fn learn_television<H: Http + Sync>(&mut self, http: &H) -> bool {
+        if self.television.is_some_and(|t| t.elapsed() < COOLDOWN) {
+            return false;
+        }
+        let Some(source) = source(http, None, TV_SCRIPT).await else { return false };
+        self.television = Some(Instant::now());
+        let Some(prepared) = Self::prepare(&source).filter(|p| p.timestamp >= TV_TIMESTAMP) else { return false };
+        self.saved = Some(prepared);
+        self.backups.clear();
+        true
+    }
+
+    async fn television_audio<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> Option<Stream> {
+        if !self.reads_television() {
+            return None;
+        }
+        let answer = self.ask(yt, http, video, Client { fields: Some(TV_FIELDS), ..TV }).await?;
+        let mut stream = self.account_stream(&answer)?;
+        stream.opens_in = player::opens_in(&answer);
+        Some(stream)
+    }
+
+    async fn music_audio<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> Option<Stream> {
+        let mut answer = match self.request(yt, http, video).await {
+            // Without the timestamp of a script YouTube Music may refuse every song.
+            None if self.saved.is_none() && self.may_learn() => {
+                self.learn(http, None).await?;
+                self.request(yt, http, video).await?
+            }
+            answer => answer?,
+        };
         if self.saved.is_some() {
             // Fails when the saved script is of no use, which also drops it.
             if let Some(stream) = self.account_stream(&answer) {
@@ -233,7 +306,7 @@ impl Premium {
             }
         }
         let scripted = self.wanted().iter().any(|itags| candidates(&answer, itags).iter().any(|(_, media)| media.needs_script()));
-        if scripted && self.saved.is_none() && !self.unreadable.is_some_and(|t| t.elapsed() < COOLDOWN) && self.learn(http, asset(&answer)).await.is_some() {
+        if scripted && self.saved.is_none() && self.may_learn() && self.learn(http, asset(&answer)).await.is_some() {
             // Only an answer to the learned timestamp matches the script.
             answer = self.request(yt, http, video).await?;
             let stream = self.account_stream(&answer);
@@ -245,6 +318,10 @@ impl Premium {
             }
         }
         self.account_stream(&answer)
+    }
+
+    fn may_learn(&self) -> bool {
+        !self.unreadable.is_some_and(|t| t.elapsed() < COOLDOWN)
     }
 
     fn account_stream(&mut self, answer: &Value) -> Option<Stream> {
@@ -260,6 +337,7 @@ impl Premium {
             if own {
                 // The account's own URL was refused: read YouTube's player script anew.
                 self.invalidate();
+                self.television = None;
             }
             return self.standard(yt, http, video).await;
         }
@@ -275,6 +353,9 @@ impl Premium {
         if matches!(failed.format.itag, 774 | 141) || own {
             self.invalidate();
         }
+        if own {
+            self.television = None;
+        }
         self.standard(yt, http, video).await
     }
 
@@ -287,7 +368,7 @@ impl Premium {
                     return None;
                 }
                 let format = Format::audio(&aac, media.url)?;
-                return Some(Stream { formats: vec![format.clone()], format, expires_in: failed.expires_in });
+                return Some(Stream { formats: vec![format.clone()], format, expires_in: failed.expires_in, opens_in: Duration::ZERO, start: None });
             }
             Backup::NeedsPlayer(path) if self.saved.is_none() => self.learn(http, path.as_deref()).await?,
             Backup::NeedsPlayer(_) => {}
@@ -357,21 +438,28 @@ impl Premium {
                 formats.push(format);
             }
         }
-        Some(Stream { format: formats.first()?.clone(), formats, expires_in: player::expires_in(answer) })
+        Some(Stream { format: formats.first()?.clone(), formats, expires_in: player::expires_in(answer), opens_in: Duration::ZERO, start: None })
     }
 
     async fn request<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str) -> Option<Value> {
         let generation = lock(&yt.plays).generation;
+        let answer = self.ask(yt, http, video, Client { fields: Some(MUSIC_FIELDS), ..WEB_REMIX }).await?;
+        lock(&yt.plays).remember(generation, video, &answer);
+        Some(answer)
+    }
+
+    /// `client`'s answer for `video`, when it plays there.
+    async fn ask<H: Http + Sync>(&mut self, yt: &InnerTube, http: &H, video: &str, client: Client<'_>) -> Option<Value> {
         let mut fields = json!({"videoId":video});
         if let Some((timestamp, _)) = self.cached_player() {
             fields["playbackContext"] = json!({"contentPlaybackContext":{"signatureTimestamp":timestamp}});
         }
         // A playback refusal alone says nothing about the health of the session.
-        let client = Client { fields: (!self.mask_rejected).then_some(MUSIC_FIELDS), ..WEB_REMIX };
+        let client = Client { fields: client.fields.filter(|_| !self.mask_rejected), ..client };
         let answer = match yt.call_once(&client, http, "player", fields.clone()).await {
             Err(Error::Status(400)) if client.fields.is_some() => {
                 self.mask_rejected = true;
-                yt.call_once(&WEB_REMIX, http, "player", fields).await
+                yt.call_once(&Client { fields: None, ..client }, http, "player", fields).await
             }
             result => result,
         };
@@ -383,15 +471,11 @@ impl Premium {
             }
             Err(_) => return None,
         };
-        if answer.pointer("/playabilityStatus/status")? != "OK" {
-            return None;
-        }
-        lock(&yt.plays).remember(generation, video, &answer);
-        Some(answer)
+        (answer.pointer("/playabilityStatus/status")? == "OK").then_some(answer)
     }
 
     async fn learn<H: Http + Sync>(&mut self, http: &H, asset: Option<&str>) -> Option<()> {
-        let source = source(http, asset).await?;
+        let source = source(http, asset, WEB_SCRIPT).await?;
         self.saved = Self::prepare(&source);
         self.unreadable = self.saved.is_none().then(Instant::now);
         self.saved.is_some().then_some(())
@@ -429,8 +513,8 @@ fn asset(answer: &Value) -> Option<&str> {
     answer.pointer("/assets/js")?.as_str()?.strip_prefix("/s/player/")
 }
 
-async fn source<H: Http + Sync>(http: &H, asset: Option<&str>) -> Option<String> {
-    // Use the same web build for a player ID, even if a page advertises a different variant.
+async fn source<H: Http + Sync>(http: &H, asset: Option<&str>, build: &str) -> Option<String> {
+    // Use the same build for a player ID, even if a page advertises a different variant.
     let api;
     let path = match asset {
         Some(path) => path,
@@ -443,7 +527,7 @@ async fn source<H: Http + Sync>(http: &H, asset: Option<&str>) -> Option<String>
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return None;
     }
-    get(http, format!("https://www.youtube.com/s/player/{id}/player_es6.vflset/en_US/base.js"), MAX_SOURCE).await
+    get(http, format!("https://www.youtube.com/s/player/{id}/{build}.vflset/en_US/base.js"), MAX_SOURCE).await
 }
 
 struct Media {

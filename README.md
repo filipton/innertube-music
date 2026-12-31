@@ -128,6 +128,13 @@ YouTube can take the standard player for a bot ("Sign in to confirm you're not a
 session then plays through its own account on every plan, Premium Lite included, and leaves the
 standard player alone for an hour. This path does not pause after a refused URL.
 
+Without Premium, YouTube Music serves only about the first minute of each song this way. The resolver
+also asks YouTube's television player, whose URL has the whole song but opens a few seconds later:
+
+- `Stream::opens_in` says how long `Stream::format`'s URL stays closed. It answers 403 until then.
+- `Stream::start`, when present, is a URL for the first `length` bytes of the same file that opens at once.
+  Play those bytes from it, then go on from `Stream::format`'s URL.
+
 Some videos are "not available" to the standard player only. A signed-in session plays each of them
 through its account too, and the next song asks the standard player first again.
 

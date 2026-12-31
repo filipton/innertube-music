@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 
 pub use auth::Cookies;
 pub use parse::{thumbnail_url, Album, AlbumLink, AlbumPage, Artist, ArtistLink, ArtistPage, Channel, Item, Playlist, PlaylistPage, SearchMore, SearchResults, Shelf, Song};
-pub use player::{pick, Format, Stream, PART};
+pub use player::{pick, Format, Start, Stream, PART};
 
 /// The folder of trimmed real answers this crate's tests parse (`tests/fixtures`), for a dependent's tests.
 #[cfg(feature = "fixtures")]
@@ -135,6 +135,11 @@ const WEB_REMIX: Client = Client { name: "WEB_REMIX", version: "1.20260707.12.00
 const VIDEOS_TAB: &str = "EgZ2aWRlb3PyBgQKAjoA";
 
 const WEB: Client = Client { name: "WEB", version: "2.20260707.01.00", number: "1", host: "www.youtube.com", user_agent: None, extra: &[], signs_in: true, as_channel: false, as_guest: false, fields: None };
+
+/// The television's player, at yt-dlp's `tv_downgraded` version: the one player that serves a signed-in
+/// listener whole songs without an attestation token.
+#[cfg(feature = "premium")]
+const TV: Client = Client { name: "TVHTML5", version: "5.20260707", number: "7", host: "www.youtube.com", user_agent: Some("Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"), extra: &[], signs_in: true, as_channel: true, as_guest: false, fields: None };
 
 /// A playlist's id as its changes name it: its browse id without the `VL`.
 fn listed(id: &str) -> &str {

@@ -48,6 +48,38 @@ pub struct Stream {
     /// (Opus in WebM).
     pub formats: Vec<Format>,
     pub expires_in: Duration,
+    /// How long YouTube still refuses `format`'s URL after it was asked: its television player's URLs open
+    /// only after the time of an advertisement.
+    pub opens_in: Duration,
+    /// Another URL for the first bytes of `format`, open at once.
+    pub start: Option<Start>,
+}
+
+/// The beginning of a stream whose own URL opens later ([`Stream::opens_in`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Start {
+    pub url: String,
+    /// The bytes to take from it: a range that goes further may be refused whole.
+    pub length: u64,
+}
+
+impl Start {
+    /// YouTube Music serves an account without Premium about a minute of a song (2026-12-31); half of that
+    /// leaves room for a song that begins quieter or louder than it goes on.
+    #[cfg(feature = "premium")]
+    const SECONDS: f64 = 30.0;
+
+    /// The start of `whole` from `music`, another URL of the same encoding of the same upload.
+    #[cfg(feature = "premium")]
+    pub(crate) fn of(whole: &Format, music: Format) -> Option<Self> {
+        let field = |f: &Format, name: &str| f.url.split(['?', '&']).find_map(|p| p.strip_prefix(name)?.strip_prefix('=')).map(str::to_owned);
+        let length = whole.length.filter(|_| whole.itag == music.itag && whole.length == music.length)?;
+        if field(whole, "lmt")? != field(&music, "lmt")? {
+            return None;
+        }
+        let seconds: f64 = field(whole, "dur")?.parse().ok().filter(|&s| s > 0.0)?;
+        Some(Self { url: music.url, length: ((length as f64 / seconds * Self::SECONDS) as u64).min(length) })
+    }
 }
 
 /// The most bytes one request of a stream's URL asks for (a `Range` header with an end): YouTube sends
@@ -93,7 +125,7 @@ pub(crate) fn stream(v: &Value) -> Result<Stream, NoStream> {
     let formats: Vec<Format> =
         v.pointer("/streamingData/adaptiveFormats").and_then(Value::as_array).into_iter().flatten().filter_map(|f| Format::audio(f, f.get("url")?.as_str()?)).collect();
     let format = pick(&formats).cloned().ok_or(NoStream::NoAudio)?;
-    Ok(Stream { format, formats, expires_in: expires_in(v) })
+    Ok(Stream { format, formats, expires_in: expires_in(v), opens_in: Duration::ZERO, start: None })
 }
 
 pub(crate) fn playback_address(v: &Value) -> Option<&str> {
@@ -102,6 +134,34 @@ pub(crate) fn playback_address(v: &Value) -> Option<&str> {
 
 pub(crate) fn expires_in(v: &Value) -> Duration {
     v.pointer("/streamingData/expiresInSeconds").and_then(Value::as_str).and_then(|s| s.parse().ok()).map_or(USUAL_EXPIRY, Duration::from_secs)
+}
+
+/// How long a television answer's URLs stay closed: its advertisements' lengths, or the time after which one
+/// can be skipped (yt-dlp's `_get_available_at_timestamp`), and a second for the clocks.
+#[cfg(feature = "premium")]
+pub(crate) fn opens_in(v: &Value) -> Duration {
+    fn seconds(v: &Value) -> f64 {
+        match v {
+            Value::Object(o) => match o.get("instreamVideoAdRenderer") {
+                Some(ad) => {
+                    let length = || {
+                        let fields = ad.get("playerVars")?.as_str()?;
+                        url::form_urlencoded::parse(fields.as_bytes()).find(|(k, _)| k == "length_seconds")?.1.parse().ok()
+                    };
+                    ad.get("skipOffsetMilliseconds").and_then(Value::as_f64).map(|ms| ms / 1000.0).or_else(length).unwrap_or(0.0)
+                }
+                None => o.values().map(seconds).sum(),
+            },
+            Value::Array(a) => a.iter().map(seconds).sum(),
+            _ => 0.0,
+        }
+    }
+    let before = |list: &str, at: &str, wanted: &str| -> f64 {
+        v.get(list).and_then(Value::as_array).into_iter().flatten().filter(|ad| ad.pointer(at).is_some_and(|k| k == wanted)).map(seconds).sum()
+    };
+    let wait = before("adPlacements", "/adPlacementRenderer/config/adPlacementConfig/kind", "AD_PLACEMENT_KIND_START")
+        + before("adSlots", "/adSlotRenderer/adSlotMetadata/triggerEvent", "SLOT_TRIGGER_EVENT_BEFORE_CONTENT");
+    if wait > 0.0 { Duration::from_secs_f64((wait + 1.0).min(120.0)) } else { Duration::ZERO }
 }
 
 #[cfg(test)]
