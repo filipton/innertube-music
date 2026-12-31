@@ -492,9 +492,23 @@ fn rows(rows: Option<&Value>, labelled: bool) -> impl Iterator<Item = Item> + '_
     rows.and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.get("musicResponsiveListItemRenderer")).filter_map(move |i| list_item(i, labelled))
 }
 
-/// The token of the rows after `rows`, which their last names when there are more.
+fn continuation_item(item: &Value) -> Option<&str> {
+    let endpoint = item.get("continuationItemRenderer")?.get("continuationEndpoint")?;
+    str_at(endpoint, "/continuationCommand/token").or_else(|| {
+        sections(endpoint, "/commandExecutorCommand/commands")
+            .filter_map(|c| c.get("continuationCommand"))
+            .find(|c| c["request"] == "CONTINUATION_REQUEST_TYPE_BROWSE")
+            .and_then(|c| str_at(c, "/token"))
+    })
+}
+
 fn more_rows(rows: Option<&Value>) -> Option<String> {
-    str_at(rows?.as_array()?.last()?, "/continuationItemRenderer/continuationEndpoint/continuationCommand/token").map(str::to_string)
+    rows?.as_array()?.iter().rev().find_map(continuation_item).map(str::to_string)
+}
+
+fn next_page(list: &Value) -> Option<String> {
+    sections(list, "/continuations").find_map(|c| str_at(c, "/nextContinuationData/continuation")).map(str::to_string)
+        .or_else(|| more_rows(list.get("contents")))
 }
 
 fn songs(items: impl Iterator<Item = Item>) -> Vec<Song> {
@@ -536,6 +550,28 @@ fn top_result(card: &Value) -> Vec<Item> {
 /// The sections of a browse or search answer at `pointer`.
 fn sections<'a>(v: &'a Value, pointer: &str) -> impl Iterator<Item = &'a Value> {
     v.pointer(pointer).and_then(Value::as_array).into_iter().flatten()
+}
+
+const SEARCH_TABS: &str = "/contents/tabbedSearchResultsRenderer/tabs";
+const BROWSE_TABS: &str = "/contents/singleColumnBrowseResultsRenderer/tabs";
+const RECORD_TABS: &str = "/contents/twoColumnBrowseResultsRenderer/tabs";
+
+/// Inactive tabs can precede the loaded one. Never merge a library tab into the search results.
+fn tab_list<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut first = None;
+    for tab in sections(v, path).filter_map(|t| t.get("tabRenderer")) {
+        if let Some(list) = tab.pointer("/content/sectionListRenderer") {
+            if tab["selected"] == true {
+                return Some(list);
+            }
+            first.get_or_insert(list);
+        }
+    }
+    first
+}
+
+fn tab_sections<'a>(v: &'a Value, path: &str) -> impl Iterator<Item = &'a Value> {
+    tab_list(v, path).into_iter().flat_map(|list| sections(list, "/contents"))
 }
 
 fn suggestion_rows(v: &Value) -> impl Iterator<Item = &Value> {
@@ -617,7 +653,7 @@ pub(crate) fn profile_ids(v: &Value) -> std::collections::HashSet<String> {
 /// shelf, or an unfiltered one's top result and the items after it, one per section.
 pub(crate) fn search(v: &Value) -> SearchResults {
     let mut found = SearchResults::default();
-    for s in sections(v, "/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents") {
+    for s in tab_sections(v, SEARCH_TABS) {
         let items: Vec<Item> = if let Some(shelf) = s.get("musicShelfRenderer") {
             shelf_items(shelf, false).collect()
         } else if let Some(card) = s.get("musicCardShelfRenderer") {
@@ -639,14 +675,12 @@ pub(crate) fn search(v: &Value) -> SearchResults {
 
 /// The token of a filtered search's next page: its shelf's. None for an unfiltered search or at its end.
 pub(crate) fn search_next(v: &Value) -> Option<String> {
-    sections(v, "/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
-        .find_map(|s| str_at(s, "/musicShelfRenderer/continuations/0/nextContinuationData/continuation"))
-        .map(str::to_string)
+    tab_sections(v, SEARCH_TABS).find_map(|s| next_page(s.get("musicShelfRenderer")?))
 }
 
 /// The token of the page after a further one ([`search_more`]); None at the end.
 pub(crate) fn search_more_next(v: &Value) -> Option<String> {
-    str_at(v, "/continuationContents/musicShelfContinuation/continuations/0/nextContinuationData/continuation").map(str::to_string)
+    next_page(v.pointer("/continuationContents/musicShelfContinuation")?)
 }
 
 /// A filtered search's further page ([`search_next`]): its shelf's rows, as [`search`] finds them.
@@ -668,11 +702,8 @@ pub(crate) fn search_more(v: &Value) -> SearchResults {
 /// The header of a two-column browse page (album, playlist); one of the account's own playlists wraps
 /// it in the header its page edits it with.
 fn responsive_header(v: &Value) -> Option<&Value> {
-    sections(v, HEADERS).find_map(|s| s.get("musicResponsiveHeaderRenderer").or_else(|| s.pointer("/musicEditablePlaylistDetailHeaderRenderer/header/musicResponsiveHeaderRenderer")))
+    tab_sections(v, RECORD_TABS).find_map(|s| s.get("musicResponsiveHeaderRenderer").or_else(|| s.pointer("/musicEditablePlaylistDetailHeaderRenderer/header/musicResponsiveHeaderRenderer")))
 }
-
-/// Where an album's or a playlist's page keeps its header.
-const HEADERS: &str = "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents";
 
 /// A video row on an album carries the recording's duration and track credits.
 fn recording(row: &Value) -> Option<&str> {
@@ -756,9 +787,6 @@ pub(crate) fn saved_playlist(v: &Value) -> Option<&str> {
     })
 }
 
-/// Where an artist page's shelves are.
-const ARTIST_SHELVES: &str = "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents";
-
 pub(crate) fn subscription(v: &Value) -> Option<&Value> {
     let header = v.get("header")?;
     header.get("musicImmersiveHeaderRenderer").or_else(|| header.get("musicVisualHeaderRenderer"))?
@@ -784,7 +812,7 @@ pub(crate) fn artist(v: &Value, id: &str) -> ArtistPage {
     let subscribed = subscription(v).is_some_and(|b| b["subscribed"] == true);
     let mut page = ArtistPage { subscribed, artist: Artist { id: id.to_string(), name, thumbnail: picture }, ..Default::default() };
     let mut videos: Vec<Song> = Vec::new();
-    for s in sections(v, ARTIST_SHELVES) {
+    for s in tab_sections(v, BROWSE_TABS) {
         if let Some(shelf) = s.get("musicShelfRenderer") {
             page.top_songs.extend(shelf_items(shelf, false).filter_map(|i| match i {
                 Item::Song(s) => Some(s),
@@ -829,14 +857,14 @@ pub(crate) fn by(artist: &Artist, songs: &mut [Song]) {
 
 /// The playlist behind the Show all of an artist page's songs.
 pub(crate) fn all_songs(v: &Value) -> Option<String> {
-    sections(v, ARTIST_SHELVES).find_map(|s| str_at(s, "/musicShelfRenderer/bottomEndpoint/browseEndpoint/browseId")?.strip_prefix("VL")).map(String::from)
+    tab_sections(v, BROWSE_TABS).find_map(|s| str_at(s, "/musicShelfRenderer/bottomEndpoint/browseEndpoint/browseId")?.strip_prefix("VL")).map(String::from)
 }
 
 /// The `browse` request body for all of a channel's videos, when its page (`v`) has no top songs and
 /// shows only the first of its videos, with a More: None for an artist with top songs.
 pub(crate) fn all_videos(v: &Value) -> Option<Value> {
     let mut more = None;
-    for s in sections(v, ARTIST_SHELVES) {
+    for s in tab_sections(v, BROWSE_TABS) {
         if s.get("musicShelfRenderer").is_some() {
             return None;
         }
@@ -874,7 +902,7 @@ pub(crate) fn channel_videos_more(v: &Value, artist: &Artist) -> Vec<Song> {
 /// The `browse` request bodies listing all of an artist's releases where its page (`v`) shows the first
 /// of them: the More of its albums' and its singles' shelves (`MPAD...`).
 pub(crate) fn all_releases(v: &Value) -> Vec<Value> {
-    sections(v, ARTIST_SHELVES)
+    tab_sections(v, BROWSE_TABS)
         .filter_map(|s| s.pointer("/musicCarouselShelfRenderer/header/musicCarouselShelfBasicHeaderRenderer/moreContentButton/buttonRenderer/navigationEndpoint/browseEndpoint"))
         .filter(|b| b.get("browseId").and_then(Value::as_str).is_some_and(|id| id.starts_with("MPAD")))
         .map(|b| {
@@ -898,7 +926,7 @@ pub(crate) fn releases(v: &Value, artist: &Artist) -> Vec<Album> {
 /// A combined discography is usable only if the whole grid arrived, including
 /// every release the artist's shelves show. Preserve albums before singles.
 pub(crate) fn discography(v: &Value, page: &ArtistPage) -> Option<Vec<Album>> {
-    let items = sections(v, ARTIST_SHELVES).find_map(|s| s.pointer("/gridRenderer/items"))?.as_array()?;
+    let items = tab_sections(v, BROWSE_TABS).find_map(|s| s.pointer("/gridRenderer/items"))?.as_array()?;
     let mut albums = releases(v, &page.artist);
     if albums.is_empty() || albums.len() != items.len() || !page.albums.iter().all(|a| albums.iter().any(|b| a.id == b.id)) {
         return None;
@@ -909,7 +937,7 @@ pub(crate) fn discography(v: &Value, page: &ArtistPage) -> Option<Vec<Album>> {
 
 /// The cards of a page that is one grid (a More's answer).
 fn grid(v: &Value) -> impl Iterator<Item = Item> + '_ {
-    let items = sections(v, ARTIST_SHELVES).find_map(|s| s.pointer("/gridRenderer/items")).and_then(Value::as_array);
+    let items = tab_sections(v, BROWSE_TABS).find_map(|s| s.pointer("/gridRenderer/items")).and_then(Value::as_array);
     items.into_iter().flatten().filter_map(|i| i.get("musicTwoRowItemRenderer")).filter_map(card)
 }
 
@@ -918,7 +946,7 @@ fn grid(v: &Value) -> impl Iterator<Item = Item> + '_ {
 pub(crate) fn playlist(v: &Value, id: &str) -> (PlaylistPage, Option<String>) {
     let header = responsive_header(v).unwrap_or(&Value::Null);
     let songs = songs(sections(v, LISTS).filter_map(|s| s.get("musicPlaylistShelfRenderer")).flat_map(|s| shelf_items(s, false)));
-    let more = more_rows(sections(v, LISTS).find_map(|s| s.pointer("/musicPlaylistShelfRenderer/contents")));
+    let more = sections(v, LISTS).find_map(|s| next_page(s.get("musicPlaylistShelfRenderer")?));
     // "150 songs • 11+ hours", or with its views first: "9M views • 248 tracks • 19 hours".
     let counted = header.get("secondSubtitle").map(runs).and_then(|r| segments(&r).find_map(|s| song_count(&joined(s))));
     let playlist = Playlist {
@@ -931,7 +959,7 @@ pub(crate) fn playlist(v: &Value, id: &str) -> (PlaylistPage, Option<String>) {
             .filter(|o| !o.is_empty()),
         song_count: counted,
         thumbnail: header.get("thumbnail").and_then(thumbnail),
-        own: sections(v, HEADERS).any(|s| s.get("musicEditablePlaylistDetailHeaderRenderer").is_some()),
+        own: tab_sections(v, RECORD_TABS).any(|s| s.get("musicEditablePlaylistDetailHeaderRenderer").is_some()),
     };
     let saved = library_toggle(header);
     (PlaylistPage { playlist, songs, saved }, more)
@@ -940,7 +968,12 @@ pub(crate) fn playlist(v: &Value, id: &str) -> (PlaylistPage, Option<String>) {
 /// A playlist's rows after its first page (`browse` of a continuation): their songs, and the token of
 /// the rows after them.
 pub(crate) fn playlist_more(v: &Value) -> Option<(Vec<Song>, Option<String>)> {
-    let list = v.pointer("/onResponseReceivedActions/0/appendContinuationItemsAction/continuationItems").filter(|v| v.is_array())?;
+    if let Some(shelf) = v.pointer("/continuationContents/musicPlaylistShelfContinuation") {
+        let list = shelf.get("contents").filter(|v| v.is_array())?;
+        return Some((songs(rows(Some(list), false)), next_page(shelf)));
+    }
+    let list = sections(v, "/onResponseReceivedActions")
+        .find_map(|action| action.pointer("/appendContinuationItemsAction/continuationItems").filter(|v| v.is_array()))?;
     Some((songs(rows(Some(list), false)), more_rows(Some(list))))
 }
 
@@ -949,7 +982,9 @@ pub(crate) fn watch_queue(v: &Value) -> Vec<Song> {
     sections(v, "/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs")
         .filter_map(|tab| tab.pointer("/tabRenderer/content/musicQueueRenderer/content/playlistPanelRenderer/contents").and_then(Value::as_array))
         .flatten()
-        .filter_map(|item| panel_video(item.get("playlistPanelVideoRenderer").or_else(|| song_of_pair(item))?))
+        .filter_map(|item| item.get("playlistPanelVideoRenderer").or_else(|| song_of_pair(item)))
+        .filter(|item| item["isPlayable"] != false)
+        .filter_map(panel_video)
         .collect()
 }
 
@@ -958,9 +993,15 @@ pub(crate) fn watch_queue(v: &Value) -> Vec<Song> {
 fn song_of_pair(item: &Value) -> Option<&Value> {
     let pair = item.get("playlistPanelVideoWrapperRenderer")?;
     let first = pair.pointer("/primaryRenderer/playlistPanelVideoRenderer");
-    let other = pair.pointer("/counterpart/0/counterpartRenderer/playlistPanelVideoRenderer");
-    let song = |v: &&Value| v.pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType").and_then(Value::as_str) == Some("MUSIC_VIDEO_TYPE_ATV");
-    first.filter(song).or(other.filter(song)).or(first)
+    let others = sections(pair, "/counterpart").filter_map(|c| c.pointer("/counterpartRenderer/playlistPanelVideoRenderer"));
+    let mut fallback = None;
+    for video in first.into_iter().chain(others).filter(|v| v["isPlayable"] != false) {
+        if str_at(video, "/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType") == Some("MUSIC_VIDEO_TYPE_ATV") {
+            return Some(video);
+        }
+        fallback.get_or_insert(video);
+    }
+    fallback
 }
 
 /// The songs a `music/get_queue` answer gives for the videos asked; a video with an audio-only twin
@@ -996,9 +1037,9 @@ fn panel_video(item: &Value) -> Option<Song> {
     Some(Song { video_id, title, artist, artists, album, duration, thumbnail: item.get("thumbnail").and_then(thumbnail), live: live(item), liked: liked(item), explicit: explicit(item), ..Default::default() })
 }
 
-/// A carousel's title and its songs, albums, artists and playlists, in order.
-fn carousel(shelf: &Value) -> Option<Shelf> {
-    let title = joined(&runs(shelf.pointer("/header/musicCarouselShelfBasicHeaderRenderer/title")?));
+fn home_shelf(section: &Value) -> Option<Shelf> {
+    let shelf = section.get("musicCarouselShelfRenderer").or_else(|| section.get("musicShelfRenderer"))?;
+    let title = words(shelf.pointer("/header/musicCarouselShelfBasicHeaderRenderer/title").or_else(|| shelf.get("title"))?)?;
     let items = shelf
         .get("contents")
         .and_then(Value::as_array)
@@ -1006,13 +1047,13 @@ fn carousel(shelf: &Value) -> Option<Shelf> {
         .flatten()
         .filter_map(|c| c.get("musicResponsiveListItemRenderer").and_then(|i| list_item(i, false)).or_else(|| c.get("musicTwoRowItemRenderer").and_then(card)))
         .collect::<Vec<_>>();
-    (!title.is_empty() && !items.is_empty()).then_some(Shelf { title, items })
+    (!items.is_empty()).then_some(Shelf { title, items })
 }
 
 /// Only Home browse endpoints can be replayed as a Home filter. A selected chip's
 /// endpoint can deselect it, so choices come from the unfiltered first page.
 pub(crate) fn home_filters(v: &Value) -> Vec<(String, String)> {
-    let chips = v.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/header/chipCloudRenderer/chips");
+    let chips = tab_list(v, BROWSE_TABS).and_then(|list| list.pointer("/header/chipCloudRenderer/chips"));
     chips.and_then(Value::as_array).into_iter().flatten().filter_map(|item| {
         let chip = item.get("chipCloudChipRenderer")?;
         let endpoint = chip.pointer("/navigationEndpoint/browseEndpoint")?;
@@ -1027,7 +1068,7 @@ pub(crate) fn home_filters(v: &Value) -> Vec<(String, String)> {
 /// History groups its rows under localized headings such as "This week". The headings
 /// are neither play timestamps nor reliable boundaries for a rolling period.
 pub(crate) fn history(v: &Value) -> Option<(Vec<Song>, Option<String>)> {
-    let list = v.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer")
+    let list = tab_list(v, BROWSE_TABS)
         .or_else(|| v.pointer("/continuationContents/sectionListContinuation"))?;
     let groups = list.get("contents")?.as_array()?;
     let shelves = groups.iter().flat_map(|s| std::iter::once(s).chain(sections(s, "/itemSectionRenderer/contents")))
@@ -1036,20 +1077,17 @@ pub(crate) fn history(v: &Value) -> Option<(Vec<Song>, Option<String>)> {
     if entries.is_empty() && groups.iter().any(|g| g.get("musicNotifierShelfRenderer").is_some()) {
         return None;
     }
-    let next = str_at(list, "/continuations/0/nextContinuationData/continuation").map(str::to_string)
-        .or_else(|| more_rows(list.get("contents")));
-    Some((entries, next))
+    Some((entries, next_page(list)))
 }
 
 /// A feed page (`browse` of `FEmusic_home`, or its continuation): its shelves, and the token of the
 /// page after it.
 pub(crate) fn feed(v: &Value) -> (Vec<Shelf>, Option<String>) {
-    let list = v
-        .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer")
+    let list = tab_list(v, BROWSE_TABS)
         .or_else(|| v.pointer("/continuationContents/sectionListContinuation"))
         .unwrap_or(&Value::Null);
-    let shelves = sections(list, "/contents").filter_map(|s| s.get("musicCarouselShelfRenderer")).filter_map(carousel).collect();
-    (shelves, str_at(list, "/continuations/0/nextContinuationData/continuation").map(str::to_string))
+    let shelves = sections(list, "/contents").filter_map(home_shelf).collect();
+    (shelves, next_page(list))
 }
 
 /// A library page (`browse` of `FEmusic_liked_playlists`, `FEmusic_liked_albums`, ...): the cards of its
@@ -1087,7 +1125,7 @@ pub(crate) fn library_next(v: &Value) -> Option<String> {
                 if let Some(t) = o.get("nextContinuationData").and_then(|d| d.get("continuation")).and_then(Value::as_str) {
                     return Some(t);
                 }
-                if let Some(t) = o.get("continuationItemRenderer").and_then(|c| c.pointer("/continuationEndpoint/continuationCommand/token")).and_then(Value::as_str) {
+                if let Some(t) = continuation_item(v) {
                     return Some(t);
                 }
                 o.values().find_map(find)
@@ -1096,7 +1134,7 @@ pub(crate) fn library_next(v: &Value) -> Option<String> {
             _ => None,
         }
     }
-    find(v).map(str::to_string)
+    find(tab_list(v, BROWSE_TABS).unwrap_or(v)).map(str::to_string)
 }
 
 /// The videos tab of a youtube.com channel in the order its "Oldest" chip sorts it: the token of that
@@ -1191,7 +1229,7 @@ pub(crate) fn youtube_library_playlists(v: &Value) -> Vec<Playlist> {
 
 pub(crate) fn library(v: &Value) -> Vec<Item> {
     let mut items = Vec::new();
-    for s in sections(v, "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents") {
+    for s in tab_sections(v, BROWSE_TABS) {
         // The grid stands alone or inside an item section.
         let inner = s.pointer("/itemSectionRenderer/contents").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
         for holder in std::iter::once(s).chain(inner) {
@@ -1224,8 +1262,8 @@ fn words(text: &Value) -> Option<String> {
 }
 
 fn account_items(v: &Value) -> impl Iterator<Item = &Value> {
-    let contents = v.pointer("/actions/0/updateChannelSwitcherPageAction/page/channelSwitcherPageRenderer/contents").and_then(Value::as_array);
-    contents.into_iter().flatten().filter_map(|c| c.get("accountItemRenderer"))
+    sections(v, "/actions").flat_map(|action| sections(action, "/updateChannelSwitcherPageAction/page/channelSwitcherPageRenderer/contents"))
+        .filter_map(|c| c.get("accountItemRenderer"))
 }
 
 fn page_id(item: &Value) -> Option<&str> {
@@ -1286,7 +1324,7 @@ impl LiteChannels {
 
 /// The signed-in account's name, as its menu shows it.
 pub(crate) fn account_name(v: &Value) -> Option<String> {
-    let header = v.pointer("/actions/0/openPopupAction/popup/multiPageMenuRenderer/header/activeAccountHeaderRenderer")?;
+    let header = sections(v, "/actions").find_map(|a| a.pointer("/openPopupAction/popup/multiPageMenuRenderer/header/activeAccountHeaderRenderer"))?;
     Some(joined(&runs(header.get("accountName")?))).filter(|n| !n.is_empty())
 }
 
@@ -1311,10 +1349,15 @@ mod tests {
                 pair(half("vid1", "One (video)", "MUSIC_VIDEO_TYPE_OMV"), half("aud1", "One", "MUSIC_VIDEO_TYPE_ATV")),
                 pair(half("aud2", "Two", "MUSIC_VIDEO_TYPE_ATV"), half("vid2", "Two (video)", "MUSIC_VIDEO_TYPE_OMV")),
                 half("ugc3", "Three", "MUSIC_VIDEO_TYPE_UGC"),
+                {"playlistPanelVideoRenderer":{"isPlayable":false,"videoId":"gone","title":{"runs":[{"text":"Gone"}]}}},
+                {"playlistPanelVideoWrapperRenderer":{
+                    "primaryRenderer":half("vid4", "Four", "MUSIC_VIDEO_TYPE_OMV"),
+                    "counterpart":[{}, {"counterpartRenderer":half("aud4", "Four", "MUSIC_VIDEO_TYPE_ATV")}]
+                }},
             ] } } } } } },
         ] } } } } });
         let ids: Vec<String> = watch_queue(&answer).into_iter().map(|s| s.video_id).collect();
-        assert_eq!(ids, ["aud1", "aud2", "ugc3"]);
+        assert_eq!(ids, ["aud1", "aud2", "ugc3", "aud4"]);
     }
     use crate::tests::fixture;
 
@@ -1322,7 +1365,64 @@ mod tests {
         serde_json::from_str(&fixture(name)).unwrap()
     }
 
+    const HEADERS: &str = "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents";
     const DAFT_PUNK: &str = "UCRr1xG_2WIDs18a6cIiCxeA";
+
+    #[test]
+    fn unrelated_actions_do_not_hide_the_account_or_playlist() {
+        let shifted = |name| {
+            let mut answer = json(name);
+            let key = if name == "playlist_more" { "onResponseReceivedActions" } else { "actions" };
+            answer[key].as_array_mut().unwrap().insert(0, serde_json::json!({"signalAction":{}}));
+            answer
+        };
+        assert_eq!(account_name(&shifted("account_menu")).as_deref(), Some("Ann Example"));
+        assert_eq!(channels(&shifted("accounts_list")).len(), 2);
+        let expected = playlist_more(&json("playlist_more")).unwrap();
+        assert_eq!(playlist_more(&shifted("playlist_more")).unwrap(), expected);
+        let mut items = json("playlist_more")["onResponseReceivedActions"][0]["appendContinuationItemsAction"]["continuationItems"].take();
+        items.as_array_mut().unwrap().push(serde_json::json!({"continuationItemRenderer":{"continuationEndpoint":{"commandExecutorCommand":{"commands":[
+            {"continuationCommand":{"request":"OTHER","token":"wrong"}},
+            {"continuationCommand":{"request":"CONTINUATION_REQUEST_TYPE_BROWSE","token":"NEXT"}}
+        ]}}}}));
+        let shelf = serde_json::json!({"continuationContents":{"musicPlaylistShelfContinuation":{"contents":items}}});
+        assert_eq!(playlist_more(&shelf), Some((expected.0, Some("NEXT".into()))));
+        assert_eq!(library_next(&shelf).as_deref(), Some("NEXT"));
+    }
+
+    #[test]
+    fn loaded_tabs_can_follow_other_tabs_and_home_can_use_plain_shelves() {
+        let shifted = |name, path: &str| {
+            let mut answer = json(name);
+            let tabs = answer.pointer_mut(path).unwrap().as_array_mut().unwrap();
+            tabs.insert(0, serde_json::json!({"tabRenderer":{"title":"Other"}}));
+            answer
+        };
+        let mut home = shifted("home", BROWSE_TABS);
+        let list = home.pointer_mut(&format!("{BROWSE_TABS}/1/tabRenderer/content/sectionListRenderer/contents")).unwrap();
+        let items = list[0]["musicCarouselShelfRenderer"]["contents"].take();
+        list[0] = serde_json::json!({"musicShelfRenderer":{"title":{"simpleText":"Quick picks"}, "contents":items}});
+        assert_eq!(feed(&home), feed(&json("home")));
+        assert_eq!(search(&shifted("search_songs", SEARCH_TABS)), search(&json("search_songs")));
+        assert_eq!(artist(&shifted("artist", BROWSE_TABS), "a"), artist(&json("artist"), "a"));
+        assert_eq!(album(&shifted("album", RECORD_TABS), "b"), album(&json("album"), "b"));
+        assert_eq!(library(&shifted("library_albums", BROWSE_TABS)), library(&json("library_albums")));
+    }
+
+    #[test]
+    fn new_page_tokens_can_follow_an_unrelated_command() {
+        let mut more = json("search_songs_more");
+        more["continuationContents"]["musicShelfContinuation"]["continuations"] = serde_json::json!([
+            {"reloadContinuationData":{"continuation":"other"}}, {"nextContinuationData":{"continuation":"next"}}
+        ]);
+        assert_eq!(search_more_next(&more).as_deref(), Some("next"));
+        let mut home = json("home_more");
+        let list = &mut home["continuationContents"]["sectionListContinuation"];
+        list["contents"].as_array_mut().unwrap().push(serde_json::json!({
+            "continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"more"}}}
+        }));
+        assert_eq!(feed(&home).1.as_deref(), Some("more"));
+    }
 
     #[test]
     fn search_songs() {

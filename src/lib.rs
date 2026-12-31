@@ -222,9 +222,9 @@ const SUBSCRIPTION: &str = reply!("header(musicImmersiveHeaderRenderer(subscript
 const RECORD_FIELDS: &str = reply!(
     "contents(twoColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(musicResponsiveHeaderRenderer,musicEditablePlaylistDetailHeaderRenderer))))),",
     "secondaryContents(sectionListRenderer(contents(musicShelfRenderer(contents(",
-    rows!("items(menuNavigationItemRenderer(navigationEndpoint(browseEndpoint(browseId)))),"), ")),musicPlaylistShelfRenderer(contents(continuationItemRenderer,", rows!(), ")))))))"
+    rows!("items(menuNavigationItemRenderer(navigationEndpoint(browseEndpoint(browseId)))),"), ")),musicPlaylistShelfRenderer(continuations,contents(continuationItemRenderer,", rows!(), ")))))))"
 );
-const PLAYLIST_MORE_FIELDS: &str = reply!("onResponseReceivedActions(appendContinuationItemsAction(continuationItems(continuationItemRenderer,", rows!(), ")))");
+const PLAYLIST_MORE_FIELDS: &str = reply!("continuationContents,onResponseReceivedActions(appendContinuationItemsAction(continuationItems(continuationItemRenderer,", rows!(), ")))");
 macro_rules! suggestion_rows {
     () => { concat!(
         "searchSuggestionRenderer(navigationEndpoint(searchEndpoint(query))),",
@@ -237,11 +237,11 @@ const SUGGESTION_FIELDS: &str = reply!(
 );
 const SEARCH_FIELDS: &str = reply!(
     "contents(tabbedSearchResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(",
-    "itemSectionRenderer(contents(", rows!(), ")),musicShelfRenderer(continuations,contents(", rows!(), ")),",
+    "itemSectionRenderer(contents(", rows!(), ")),musicShelfRenderer(continuations,contents(continuationItemRenderer,", rows!(), ")),",
     "musicCardShelfRenderer(title,subtitle,thumbnail,subtitleBadges,buttons,menu,onTap,thumbnailOverlay,contents(", rows!(), ")))))))))"
 );
 /// A filtered search's next page (`search` of a shelf's continuation).
-const SEARCH_MORE_FIELDS: &str = reply!("continuationContents(musicShelfContinuation(continuations,contents(", rows!(), ")))");
+const SEARCH_MORE_FIELDS: &str = reply!("continuationContents(musicShelfContinuation(continuations,contents(continuationItemRenderer,", rows!(), ")))");
 const RELEASE_FIELDS: &str = reply!(
     "contents(singleColumnBrowseResultsRenderer(tabs(tabRenderer(content(sectionListRenderer(contents(gridRenderer(items(",
     "musicTwoRowItemRenderer(title,subtitle,thumbnailRenderer(musicThumbnailRenderer(thumbnail(thumbnails(url)))),",
@@ -383,6 +383,15 @@ fn missing_details(s: &Song) -> bool {
 
 fn missing_ids<'a>(songs: impl Iterator<Item = &'a Song>) -> Vec<String> {
     songs.filter(|s| missing_details(s)).map(|s| s.video_id.clone()).collect()
+}
+
+fn queue_body<T: AsRef<str>>(ids: &[T]) -> Value {
+    if let [only] = ids {
+        return json!({ "videoIds": [only.as_ref()] });
+    }
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<_> = ids.iter().map(AsRef::as_ref).filter(|id| seen.insert(*id)).collect();
+    json!({ "videoIds": unique })
 }
 
 fn apply_details<'a>(songs: impl IntoIterator<Item = &'a mut Song>, details: &[Song]) {
@@ -1766,8 +1775,9 @@ impl InnerTube {
         if let Ok(all) = self.call(&WEB_REMIX, http, "browse", body.clone()).await {
             let mut videos = parse::channel_videos(&all, &overview.page.artist);
             let mut next = parse::library_next(&all);
+            let mut seen = std::collections::HashSet::new();
             for _ in 1..CHANNEL_PAGES {
-                let Some(token) = next.take() else { break };
+                let Some(token) = next.take().filter(|t| seen.insert(t.clone())) else { break };
                 let Ok(more) = self.call(&WEB_REMIX, http, "browse", json!({ "continuation": token })).await else { break };
                 videos.extend(parse::channel_videos_more(&more, &overview.page.artist));
                 next = parse::library_next(&more);
@@ -1816,8 +1826,9 @@ impl InnerTube {
         let Ok(tab) = self.call(&WEB, http, "browse", json!({ "browseId": artist.id, "params": VIDEOS_TAB })).await else { return Vec::new() };
         let mut next = parse::oldest_videos(&tab);
         let mut older = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for _ in 0..CHANNEL_PAGES {
-            let Some(token) = next.take() else { break };
+            let Some(token) = next.take().filter(|t| seen.insert(t.clone())) else { break };
             let Ok(page) = self.masked(WEB, http, "browse", json!({ "continuation": token }), VIDEO_FIELDS).await else { break };
             let (videos, after) = parse::youtube_channel_videos(&page, artist);
             let count = videos.len();
@@ -1899,7 +1910,7 @@ impl InnerTube {
         if ids.is_empty() {
             return Vec::new();
         }
-        let Ok(answer) = self.masked(WEB_REMIX, http, "music/get_queue", json!({ "videoIds": ids }), QUEUE_FIELDS).await else { return Vec::new() };
+        let Ok(answer) = self.masked(WEB_REMIX, http, "music/get_queue", queue_body(&ids), QUEUE_FIELDS).await else { return Vec::new() };
         parse::queue(&answer)
     }
 
@@ -1917,7 +1928,7 @@ impl InnerTube {
         if videos.is_empty() {
             return Ok(Vec::new());
         }
-        let answer = self.call(&WEB_REMIX, http, "music/get_queue", json!({ "videoIds": videos })).await?;
+        let answer = self.call(&WEB_REMIX, http, "music/get_queue", queue_body(videos)).await?;
         let songs = parse::preview_queue(&answer);
         let by_id: std::collections::HashMap<_, _> = songs.iter().filter(|s| s.duration > 0 || s.live).map(|s| (s.video_id.as_str(), s)).collect();
         Ok(videos.iter().filter_map(|id| by_id.get(id).copied().cloned()).collect())
@@ -1973,8 +1984,9 @@ impl InnerTube {
         let filters = if params.is_none() { parse::home_filters(&first) } else { Vec::new() };
         let (mut shelves, mut next) = parse::feed(&first);
         drop(first);
+        let mut seen = std::collections::HashSet::new();
         for _ in 1..HOME_PAGES {
-            let Some(token) = next.take() else { break };
+            let Some(token) = next.take().filter(|t| seen.insert(t.clone())) else { break };
             let (more, after) = parse::feed(&self.call(&client, http, "browse", json!({ "continuation": token })).await?);
             shelves.extend(more);
             next = after;
@@ -2006,8 +2018,12 @@ impl InnerTube {
 
     async fn library<H: Http + Sync>(&self, http: &H, id: &str) -> Result<Vec<Item>, H::Error> {
         let (mut items, mut next) = self.library_page(http, id, None).await?;
+        let mut seen = std::collections::HashSet::new();
         for _ in 1..LIBRARY_PAGES {
             let Some(token) = next.take() else { break };
+            if !seen.insert(token.clone()) {
+                return Err(Error::Parse("repeated library page".into()));
+            }
             let (more, after) = self.library_page(http, id, Some(&token)).await?;
             items.extend(more);
             next = after;
@@ -2021,11 +2037,15 @@ impl InnerTube {
         self.account()?;
         let mut body = json!({ "browseId": "FEmusic_history" });
         let mut songs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for _ in 0..LIBRARY_PAGES {
             let page = self.call(&WEB_REMIX, http, "browse", body).await?;
             let (entries, next) = parse::history(&page).ok_or_else(|| Error::Parse("No history list".into()))?;
             songs.extend(entries);
             let Some(token) = next else { break };
+            if !seen.insert(token.clone()) {
+                return Err(Error::Parse("repeated history page".into()));
+            }
             body = json!({ "continuation": token });
         }
         self.fill_lengths(http, songs.iter_mut().filter(|s| s.duration == 0)).await;
@@ -2054,8 +2074,9 @@ impl InnerTube {
     async fn youtube_library_playlists<H: Http + Sync>(&self, http: &H) -> Result<Vec<Playlist>, H::Error> {
         let first = self.call(&WEB, http, "browse", json!({ "browseId": "FEplaylist_aggregation" })).await?;
         let (mut lists, mut next) = (parse::youtube_library_playlists(&first), parse::library_next(&first));
+        let mut seen = std::collections::HashSet::new();
         for _ in 1..LIBRARY_PAGES {
-            let Some(token) = next.take() else { break };
+            let Some(token) = next.take().filter(|t| seen.insert(t.clone())) else { break };
             let more = self.call(&WEB, http, "browse", json!({ "continuation": token })).await?;
             lists.extend(parse::youtube_library_playlists(&more));
             next = parse::library_next(&more);
@@ -3167,6 +3188,13 @@ pub(crate) mod tests {
         assert_eq!(page.top_songs.len(), 4);
         assert!(page.top_songs.iter().all(|s| !s.artist.is_empty()), "by the channel");
         assert_eq!(body(&fake.asked()[2])["continuation"], "T1");
+
+        let mut repeated = more;
+        repeated["continuationContents"]["gridContinuation"]["continuations"] = json!([{"nextContinuationData":{"continuation":"T1"}}]);
+        let fake = Fake::answering(&[(200, &fixture("artist_channel")), (200, &grid.to_string()), (200, &repeated.to_string()), (200, &fixture("queue"))]);
+        let page = ready(InnerTube::default().artist(&fake, "UCRv7T0DoP6Ndf469wcGiQNg")).unwrap();
+        assert_eq!(page.top_songs.len(), 4);
+        assert_eq!(fake.asked().iter().filter(|r| body(r)["continuation"] == "T1").count(), 1);
     }
 
     /// A channel YouTube Music lists only its newest videos of gets the older ones from its youtube.com
@@ -3802,6 +3830,38 @@ pub(crate) mod tests {
         let held = Holding::after(vec![ok("artist"), status(503, &[])]);
         assert_eq!(held.asked(InnerTube::default().artist(&held, "UCRr1xG_2WIDs18a6cIiCxeA")), 1 + 1 + 2 + 1,
             "after the combined list fails, the album and single shelves and the queue go out together");
+    }
+
+    #[test]
+    fn repeating_tokens_do_not_repeat_requests_or_corrupt_library_snapshots() {
+        let next = json!([{}, {"nextContinuationData":{"continuation":"FIXTURE_CONTINUATION"}}]);
+        let mut more: Value = serde_json::from_str(&fixture("home_more")).unwrap();
+        more["continuationContents"]["sectionListContinuation"]["continuations"] = next.clone();
+        let http = Fake::answering(&[(200, &fixture("home")), (200, &more.to_string())]);
+        assert_eq!(ready(InnerTube::default().home(&http)).unwrap().len(), 4);
+        assert_eq!(http.asked().iter().filter(|r| r.url.contains("/browse")).count(), 2);
+
+        let page = json!({"continuationContents":{"musicShelfContinuation":{"contents":[], "continuations":next}}}).to_string();
+        let http = Fake::answering(&[(200, &page), (200, &page)]);
+        assert!(matches!(ready(signed_in().library_albums(&http)), Err(Error::Parse(_))));
+        assert_eq!(http.asked().len(), 2);
+        let history = json!({"continuationContents":{"sectionListContinuation":{"contents":[], "continuations":next}}}).to_string();
+        let http = Fake::answering(&[(200, &history), (200, &history)]);
+        assert!(matches!(ready(signed_in().history(&http)), Err(Error::Parse(_))));
+        assert_eq!(http.asked().len(), 2);
+    }
+
+    #[test]
+    fn repeated_songs_share_metadata_without_losing_queue_positions() {
+        let ids = ["hHZ4ej144rc", "5F28ye50-Kc", "hHZ4ej144rc"];
+        let http = Fake::with(vec![ok("queue"), ok("queue")]);
+        let yt = InnerTube::default();
+        let songs = ready(yt.songs(&http, &ids)).unwrap();
+        assert_eq!(songs.iter().map(|s| s.video_id.as_str()).collect::<Vec<_>>(), ids);
+        ready(yt.details(&http, ids.iter().map(|s| s.to_string()).collect()));
+        for r in http.asked() {
+            assert_eq!(body(&r)["videoIds"], json!(&ids[..2]));
+        }
     }
 
     /// The home feed is its first page and each its continuation names after it, to its end, shelf by
